@@ -557,6 +557,7 @@
   "konto_ai_text": "Du hast heute {p} % deines Tageslimits verbraucht.",
   "konto_ai_reset": "Neues Limit ab {r}",
   "konto_ai_global": "das gemeinsame Tageslimit aller ist zu {p} % verbraucht",
+  "konto_ai_month": "das gemeinsame Monatslimit aller ist zu {p} % verbraucht (neu ab {r})",
   "konto_quiet_now": "Gerade läuft deine Ruhezeit ({s}:00 bis {e}:00). Meldungen kommen danach.",
   "konto_notif_intro": "Der Bot schreibt dir per PN, sobald eine Art in den gewählten Ländern lieferbar ist. Pausierte Benachrichtigungen bleiben gespeichert, werden aber nicht geprüft.",
   "konto_col_species": "Art / Gattung",

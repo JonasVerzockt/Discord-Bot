@@ -1,6 +1,6 @@
 # AAM Discord Bot
 
-**Aktuelle Version:** `5.2.6` · Lizenz: AGPL-3.0-or-later
+**Aktuelle Version:** `5.2.9` · Lizenz: AGPL-3.0-or-later
 
 > ### 💖 Projekt unterstützen
 > Der Bot und der Server, auf dem er läuft, werden **privat finanziert**. Wenn dir das Projekt gefällt und du die **Serverkosten** und Weiterentwicklung unterstützen möchtest, freue ich mich sehr über eine kleine Spende:
@@ -233,6 +233,8 @@ AI_CHAT_CHANNEL_IDS=123456789012345678
 # Tages-Budgets in USD (Reset taeglich 00:00 UTC)
 AI_CHAT_DAILY_BUDGET_USD=0.50
 AI_CHAT_USER_DAILY_BUDGET_USD=0.10
+# Globales Monatsbudget in USD (alle zusammen, Reset am 1. um 00:00 UTC), 0 = aus
+AI_CHAT_MONTHLY_BUDGET_USD=0
 
 # Limits pro Anfrage
 # AI_CHAT_MAX_INPUT_CHARS=1500
@@ -358,7 +360,7 @@ PYTHONUNBUFFERED=1
 # ── Jahresrückblick ───────────────────────────────────────────────────────────
 # Kanal für den Community-Rückblick am 31.12. um 23:00 (Berliner Zeit). Leer/0 = kein Post.
 # YEAR_REVIEW_CHANNEL_ID=
-# KI-Chat-Werkzeuge (Angebote, Preise, Shops, Codes abfragen) und max. Runden pro Frage:
+# KI-Chat-Werkzeuge (Arten, Shops, Schwarmflug, Termine, Markt abfragen) und max. Runden pro Frage:
 # AI_CHAT_TOOLS=true
 # AI_CHAT_TOOL_ROUNDS=3
 ```
@@ -740,7 +742,8 @@ Der AI-Chat-Bot reagiert ausschließlich auf **@-Erwähnungen** in den konfiguri
 **Budget-Kontrolle (Tagesreset 00:00 UTC / 01:00 MEZ / 02:00 MESZ):**
 - Globales Tagesbudget (`AI_CHAT_DAILY_BUDGET_USD`, Standard: $0,50) – gemeinsamer Pool aller User
 - Pro-User-Tagesbudget (`AI_CHAT_USER_DAILY_BUDGET_USD`, Standard: $0,10) – individuelles Limit
-- Ist eines der Budgets erschöpft, antwortet der Bot mit einer Fehlermeldung inkl. geschätzter Anforderungskosten und Resetzeit
+- Globales Monatsbudget (`AI_CHAT_MONTHLY_BUDGET_USD`, Standard: 0 = aus) – Summe aller Tageswerte im laufenden UTC-Monat, Reset am 1. um 00:00 UTC; gilt für Discord und den Board-Chat gemeinsam. `/ai_status` zeigt den Monatsstand, „Mein Konto“ ab 90 %
+- Ist eines der Budgets erschöpft, antwortet der Bot mit einer Fehlermeldung inkl. geschätzter Anforderungskosten und Resetzeit (beim Monatslimit: Hinweis auf den 1. des Folgemonats statt „morgen“)
 
 **Dateianhänge:** Der Bot verarbeitet Anhänge die zusammen mit einer @-Erwähnung gesendet werden:
 
@@ -750,6 +753,19 @@ Der AI-Chat-Bot reagiert ausschließlich auf **@-Erwähnungen** in den konfiguri
 | Textdateien | txt, md, csv, log | 10 KB |
 | Videos | – | nicht unterstützt (wird abgelehnt) |
 | Sonstige | – | nicht unterstützt (wird abgelehnt) |
+
+**Werkzeuge (Tool Use, `utils/ai_tools.py`, abschaltbar mit `AI_CHAT_TOOLS=false`):** Die KI fragt echte Daten ab statt zu raten. Gebündelt, damit die Werkzeugbeschreibungen (bei jeder Anfrage mitgeschickt) klein bleiben:
+
+| Werkzeug | Ansichten | Datenquelle |
+|---|---|---|
+| `art_suchen` | Name suchen, Synonym → gültiger Name | Shop-Angebot, AntCat-Artenliste |
+| `art` | `angebote` (optional `shop_laender`, `lieferung_ch`), `preisverlauf`, `saison` | Shopdaten, Preishistorie, `species_stock_daily` |
+| `shop` | `info` (Bewertung, Lieferzeit, Sortiment, Preisniveau mit Richtung, Partner), `rabattcodes` | Shopdaten, Bewertungen, Rabattcode-Kanal |
+| `schwarmflug` | `prognose` (heute/morgen je Region), `steckbrief` (Flugzeit einer Art/Gattung), `aktuell` (Meldungen der letzten Tage) | Prognose, Schwarmflug-Meldungen – **nur Regionen, nie Orte oder Meldende** |
+| `termine` | kommende freigegebene Termine, optional je Land | Board-Kalender (ohne Einreicher) |
+| `markt` | Shops, Angebote, Arten, Preis-Kennzahlen, Verbreitung | Marktstatistik (`/stats`) |
+
+Warnhinweise zu Shops gibt es bewusst nicht über die KI. Die alten Werkzeugnamen (`angebote`, `preisverlauf`, `shop_info`, `rabattcodes`) werden weiter angenommen.
 
 **System-Prompt:** Wird beim Start aus sprachspezifischen Dateien geladen – `ai_chat_system_prompt_de.txt`, `ai_chat_system_prompt_en.txt`, `ai_chat_system_prompt_eo.txt`. Der Platzhalter `{model}` wird automatisch durch das konfigurierte Modell ersetzt. Jeder Prompt ist vollständig in der jeweiligen Sprache verfasst und konfiguriert die KI als AAM-Community-Assistent für Ameisenhaltung, inkl. Quellenpflicht, Jugendschutz und Discord-Markdown-Formatierung. Die `en`-Datei ist Pflicht und dient als Fallback für alle Sprachen – fehlt sie, wird beim Start ein Fehler geloggt und der KI-Chat lehnt Anfragen mit einer Fehlermeldung ab.
 
@@ -1357,7 +1373,7 @@ python tests/static_check.py && python -m pytest tests/
 **Automatisch auf GitHub:** Der Workflow [`.github/workflows/tests.yml`](.github/workflows/tests.yml) führt beides bei jedem Push auf `beta`/`main` und bei jedem Pull Request aus (Python 3.13, exakt die gepinnten Versionen). **Roter Haken am Pull Request `beta` → `main` = nicht mergen**, sonst zieht der Auto-Deploy den kaputten Stand auf den Server.
 
 - **`tests/static_check.py`** – pyflakes über den gesamten Code: Syntaxfehler, undefinierte Namen, unbenutzte Importe/Variablen. Einziger ignorierter Fehlalarm: Texte in py-cord-Optionen (`discord.Option(...)` als Parameter-Annotation).
-- **`tests/test_*.py`** – pytest (270 Tests + 1 Prüfung mit echten Umrissen, nur wenn `static/*.geojson` vorhanden): alle Cogs laden, jede Board-Seite/-Aktion ohne Serverfehler, Templates, Übersetzungen; Kernlogik (Grabber-Artnamen, Arten-Matching, Termine, Sicherheit, Währungen, Texte); Benachrichtigungen (Verfügbarkeit nach Region/Gattung/Blacklist/CH, Grund von Preisänderungen, Bestand, Preis-Ampel); Rabattcode-Prüfung (KI-Antwort durch feste Antwort ersetzt); Preis-DMs (Vergleichsbasis, günstiger/teurer mit Grund, Zielpreis und Modus „ersetzt“, Ruhezeit, Varianten, gesperrte DMs → Server-Kanal, Arten-Beobachtung mit Varianten und Tages-Übersicht); Review-Bot (neue/geteilte/bearbeitete/gelöschte Bewertungen, 🟡-Fälle, Schutz vor Überschreiben fremder Zeilen, Abgleich beim Start; Discord, Sheet und KI durch Attrappen ersetzt); Angebots-Alarme („verkauft“-Erkennung, Puffer, Nachtruhe, Admin-⏸️, Ruhezeit, ✅/🔄, Rückblick); Verfügbarkeits-DMs (Regionen, gesehen, Rückfrage 👍/🔄/abgelaufen, gesperrte DMs); Schwarmflug (Meldungen lesen, Kommentar statt Meldung, Ort übernehmen, Alarm-PNs, Steckbrief) und Prognose (Tagesmerkmale, logistische Regression, AUC, Stufen, Flugfenster); Wochen-Digest; iNaturalist (Verknüpfen, Reaktionen, Zählregel, Rangliste; API durch feste Antworten ersetzt); Stichproben der Menüs (Preis-Tracking, Karte); Auto-Deploy mit echten Git-Repos (Rollback, abgelehnte Commits, DM).
+- **`tests/test_*.py`** – pytest (300 Tests + 1 Prüfung mit echten Umrissen, nur wenn `static/*.geojson` vorhanden): alle Cogs laden, jede Board-Seite/-Aktion ohne Serverfehler, Templates, Übersetzungen; Kernlogik (Grabber-Artnamen, Arten-Matching, Termine, Sicherheit, Währungen, Texte); Benachrichtigungen (Verfügbarkeit nach Region/Gattung/Blacklist/CH, Grund von Preisänderungen, Bestand, Preis-Ampel); Rabattcode-Prüfung (KI-Antwort durch feste Antwort ersetzt); Preis-DMs (Vergleichsbasis, günstiger/teurer mit Grund, Zielpreis und Modus „ersetzt“, Ruhezeit, Varianten, gesperrte DMs → Server-Kanal, Arten-Beobachtung mit Varianten und Tages-Übersicht); Review-Bot (neue/geteilte/bearbeitete/gelöschte Bewertungen, 🟡-Fälle, Schutz vor Überschreiben fremder Zeilen, Abgleich beim Start; Discord, Sheet und KI durch Attrappen ersetzt); Angebots-Alarme („verkauft“-Erkennung, Puffer, Nachtruhe, Admin-⏸️, Ruhezeit, ✅/🔄, Rückblick); Verfügbarkeits-DMs (Regionen, gesehen, Rückfrage 👍/🔄/abgelaufen, gesperrte DMs); Schwarmflug (Meldungen lesen, Kommentar statt Meldung, Ort übernehmen, Alarm-PNs, Steckbrief) und Prognose (Tagesmerkmale, logistische Regression, AUC, Stufen, Flugfenster); Wochen-Digest; iNaturalist (Verknüpfen, Reaktionen, Zählregel, Rangliste; API durch feste Antworten ersetzt); Stichproben der Menüs (Preis-Tracking, Karte); KI-Werkzeuge (Art, Shop, Schwarmflug, Termine, Markt; Datenschutz: keine Orte/Namen); Auto-Deploy mit echten Git-Repos (Rollback, abgelehnte Commits, DM).
 - **`tests/deploy_check.py`** – die Vorabprüfung, die `update.py` auf dem Server vor jedem Neustart ausführt (nur Laufzeit-Pakete nötig).
 - **`tests/board_snapshot.py`** – ruft alle Board-Seiten (Gast/Mitglied/Admin × de/en/eo) und rund 50 Formular-Aktionen auf und speichert Antworten + Datenbankinhalt. Zwei Snapshots (vor/nach einer Änderung) vergleicht `--compare`; „0 Unterschiede“ heißt: sichtbares Verhalten unverändert.
 - **`tests/command_tree_snapshot.py`** – schreibt alle Slash-Befehle (Optionen, Choices, Übersetzungen), Listener und Task-Loops als JSON – zum Vergleich vor/nach einer Änderung.

@@ -327,6 +327,37 @@ def get_global_cost_today() -> float:
     return row[0] if row else 0.0
 
 
+def _month() -> str:
+    """Aktueller UTC-Monat als YYYY-MM."""
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def get_global_cost_month() -> float:
+    """Globale Kosten des laufenden UTC-Monats (Summe der Tageswerte, user_id=0)."""
+    with _db() as con:
+        row = con.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0) FROM ai_chat_budget WHERE user_id=0 AND date LIKE ?",
+            (_month() + "-%",)
+        ).fetchone()
+    return float(row[0] or 0.0)
+
+
+def month_exhausted(estimated_cost: float = 0.0) -> bool:
+    """Reicht das globale Monatsbudget nicht mehr? (False, wenn kein Monatslimit gesetzt ist)"""
+    limit = cfg.AI_CHAT_MONTHLY_BUDGET_USD
+    return bool(limit > 0 and get_global_cost_month() + estimated_cost > limit)
+
+
+def _month_reset_str() -> str:
+    """Nächster Monatsreset (1. des Folgemonats, 00:00 UTC) mit Berliner Zeit."""
+    from utils.timez import BERLIN
+    now = datetime.now(timezone.utc)
+    first = (now.replace(day=1, hour=0, minute=0, second=0, microsecond=0) + timedelta(days=32)).replace(day=1)
+    local = first.astimezone(BERLIN)
+    tz = "MESZ" if local.dst() else "MEZ"
+    return f"00:00 UTC / {local.strftime('%H:%M')} {tz} ({first.strftime('%d.%m.%Y')})"
+
+
 def get_user_cost_today(user_id: int) -> float:
     """Gibt die bisherigen Kosten eines Users für heute (UTC) zurück."""
     with _db() as con:
@@ -420,6 +451,14 @@ def check_budget(user_id: int, estimated_cost: float, lang: str = "en") -> tuple
     user_used   = get_user_cost_today(user_id)
     reset_str   = _reset_time_str()
 
+    if month_exhausted(estimated_cost):
+        limit = cfg.AI_CHAT_MONTHLY_BUDGET_USD
+        return False, l10n.get(
+            "ai_budget_month_exhausted", lang,
+            limit=limit, remaining=max(0.0, limit - get_global_cost_month()),
+            estimated=estimated_cost, reset=_month_reset_str(),
+        )
+
     if global_used + estimated_cost > cfg.AI_CHAT_DAILY_BUDGET_USD:
         remaining = max(0.0, cfg.AI_CHAT_DAILY_BUDGET_USD - global_used)
         return False, l10n.get(
@@ -443,7 +482,13 @@ def get_budget_status(user_id: int) -> dict:
     """Gibt eine Zusammenfassung des aktuellen Budget-Status zurück."""
     global_used = get_global_cost_today()
     user_used   = get_user_cost_today(user_id)
+    m_limit = cfg.AI_CHAT_MONTHLY_BUDGET_USD
+    m_used  = get_global_cost_month() if m_limit > 0 else 0.0
     return {
+        "month_used":   m_used,
+        "month_limit":  m_limit if m_limit > 0 else None,
+        "month_pct":    (m_used / m_limit * 100) if m_limit > 0 else 0.0,
+        "month_reset":  _month_reset_str() if m_limit > 0 else None,
         "global_used":  global_used,
         "global_limit": cfg.AI_CHAT_DAILY_BUDGET_USD,
         "global_pct":   (global_used / cfg.AI_CHAT_DAILY_BUDGET_USD * 100)
@@ -745,7 +790,8 @@ async def chat(
             add_cost(user_id, precheck_cost)   # bereits verbrauchte Haiku-Vorklassifikation abrechnen
         return {"ok": False, "answer": budget_msg, "cost": precheck_cost,
                 "history": [], "is_error": False,
-                "budget_exceeded": True, "estimated": estimated, "model": model}
+                "budget_exceeded": True, "budget_scope": "month" if month_exhausted(estimated) else "day",
+                "estimated": estimated, "model": model}
 
     # 6. API-Call. Prompt-Caching NUR bei Reply-Fortsetzung (aktives Gespraech):
     #    dann kommen weitere Turns schnell und mit identischem System+Shop-Praefix

@@ -557,6 +557,7 @@
   "konto_ai_text": "Vi uzis hodiaŭ {p} % de via taga limo.",
   "konto_ai_reset": "Nova limo ekde {r}",
   "konto_ai_global": "la komuna taga limo por ĉiuj estas uzita je {p} %",
+  "konto_ai_month": "la komuna monata limo por ĉiuj estas uzita je {p} % (nova ekde {r})",
   "konto_quiet_now": "Viaj silentaj horoj nun validas ({s}:00 ĝis {e}:00). Mesaĝoj venos poste.",
   "konto_notif_intro": "La roboto sendas al vi PM, tuj kiam specio estas havebla en la elektitaj landoj. Paŭzigitaj sciigoj restas konservitaj, sed ne estas kontrolataj.",
   "konto_col_species": "Specio / genro",

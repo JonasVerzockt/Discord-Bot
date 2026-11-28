@@ -43,7 +43,7 @@
 {% if d.ai %}<div class=chartbox><h4>🤖 {{ t('konto_ai_h') }}</h4>
  <p style="margin:2px 0">{{ t('konto_ai_text', p=d.ai.pct) }}</p>
  <div class=bar style="max-width:420px"><i style="width:{{ d.ai.pct }}%;{% if d.ai.pct >= 90 %}background:#d29922{% endif %}"></i></div>
- <p class=muted style="margin:6px 0 0">{{ t('konto_ai_reset', r=d.ai.reset) }}{% if d.ai.global_pct >= 90 %} · {{ t('konto_ai_global', p=d.ai.global_pct) }}{% endif %}</p>
+ <p class=muted style="margin:6px 0 0">{{ t('konto_ai_reset', r=d.ai.reset) }}{% if d.ai.global_pct >= 90 %} · {{ t('konto_ai_global', p=d.ai.global_pct) }}{% endif %}{% if d.ai.month_pct >= 90 %} · {{ t('konto_ai_month', p=d.ai.month_pct, r=d.ai.month_reset) }}{% endif %}</p>
 </div>{% endif %}
 {% if quiet_now %}<div class=flash style="margin-top:12px">🌙 {{ t('konto_quiet_now', s=d.prefs.quiet_start, e=d.prefs.quiet_end) }}</div>{% endif %}
 </section>

@@ -197,8 +197,8 @@ class DirectoryCog(commands.Cog, name="Directory"):
                            excl=len(sh["exclusive"]))
             if sh["price_level"] is not None:
                 pl = sh["price_level"]
-                key = "dir_shop_level_avg" if abs(pl) <= 2 else (
-                    "dir_shop_level_below" if pl < 0 else "dir_shop_level_above")
+                key = {"im_schnitt": "dir_shop_level_avg", "guenstiger": "dir_shop_level_below",
+                       "teurer": "dir_shop_level_above"}[D.price_level_verdict(pl)]
                 val += "\n" + l10n.get(key, lang, p=abs(pl), n=sh["price_level_n"])
             e.add_field(name=l10n.get("dir_shop_assort_h", lang), value=val, inline=False)
         if codes:

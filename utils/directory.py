@@ -52,6 +52,18 @@ _cache: dict = {"at": 0.0, "data": None}
 
 # Mindestzahl Shops je Art für den Preisniveau-Vergleich eines Shops
 _LEVEL_MIN_SHOPS = 3
+# Bis zu ±2 % gilt ein Shop als „im Schnitt“ (gleiche Grenze für /shop und das KI-Werkzeug)
+_LEVEL_AVG_BAND = 2
+
+
+def price_level_verdict(level: int | None) -> str | None:
+    """price_level (Median der Verhältnisse eigener Preis / Median aller Shops je Art, −1, in %)
+    → 'teurer' (positiv) | 'guenstiger' (negativ) | 'im_schnitt' (|x| ≤ 2) | None (kein Vergleich)."""
+    if level is None:
+        return None
+    if abs(level) <= _LEVEL_AVG_BAND:
+        return "im_schnitt"
+    return "guenstiger" if level < 0 else "teurer"
 
 
 def domain_of(url_or_name: str) -> str:
