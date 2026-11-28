@@ -118,8 +118,8 @@ async def h_chat_send(req):
     used = result.get("model") or model
     out = {"answer": result.get("answer") or translate(lang, "chat_error"), "conv": None}
     if result.get("budget_exceeded"):
-        from cogs.ai_chat import _model_price_overview
-        out["answer"] += "\n\n" + _model_price_overview(lang) + "\n\n" + l10n.get("ai_budget_retry_hint", lang)
+        from cogs.ai_chat import _model_price_overview, retry_hint_key
+        out["answer"] += "\n\n" + _model_price_overview(lang) + "\n\n" + l10n.get(retry_hint_key(result), lang)
     else:
         from cogs.ai_chat import _model_footer
         out["footer"] = _model_footer(used, lang) + (f" · 💰 ${result['cost']:.5f}" if result.get("cost") else "")
