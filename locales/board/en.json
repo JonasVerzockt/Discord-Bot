@@ -558,6 +558,8 @@
   "konto_ai_reset": "New limit from {r}",
   "konto_ai_global": "the shared daily limit for everyone is {p} % used",
   "konto_ai_month": "the shared monthly limit for everyone is {p} % used (resets {r})",
+  "konto_ai_year": "the shared yearly limit for everyone is {p} % used",
+  "konto_ai_credit": "credit beyond your daily limit: ${c}",
   "konto_quiet_now": "Your quiet hours are active right now ({s}:00 to {e}:00). Messages will follow afterwards.",
   "konto_notif_intro": "The bot sends you a DM as soon as a species is available in the chosen countries. Paused notifications stay saved but are not checked.",
   "konto_col_species": "Species / genus",
