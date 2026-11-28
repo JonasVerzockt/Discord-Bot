@@ -98,6 +98,11 @@ def _resolve_model_meta(model_id: str) -> dict:
     return AI_MODELS[0]  # Fallback: guenstigstes Modell
 
 
+def retry_hint_key(result: dict) -> str:
+    """Hinweis nach Budget-Stopp: beim Monatslimit nicht „morgen“, sondern „ab dem 1.“."""
+    return "ai_budget_retry_hint_month" if result.get("budget_scope") == "month" else "ai_budget_retry_hint"
+
+
 def _model_footer(model_id: str, lang: str) -> str:
     """Footer-Baustein: 'Modellname · 🟡 Kostenstufe'."""
     meta = _resolve_model_meta(model_id)
@@ -493,7 +498,7 @@ class AiChatCog(commands.Cog):
             answer_with_disclaimer = (
                 result["answer"]
                 + "\n\n" + _model_price_overview(lang)
-                + "\n\n" + l10n.get("ai_budget_retry_hint", lang)
+                + "\n\n" + l10n.get(retry_hint_key(result), lang)
             )
         else:
             # Disclaimer (inkl. Modell-Kennzeichnung + tatsächliche Kosten) anhaengen
@@ -547,9 +552,10 @@ class AiChatCog(commands.Cog):
         lang = await get_user_lang(self.bot, ctx.author.id, ctx.guild_id)
         s = get_budget_status(ctx.author.id)
 
-        if s["global_pct"] >= 90 or s["user_pct"] >= 90:
+        worst = max(s["global_pct"], s["user_pct"], s["month_pct"])
+        if worst >= 90:
             color = discord.Color.red()
-        elif s["global_pct"] >= 70 or s["user_pct"] >= 70:
+        elif worst >= 70:
             color = discord.Color.orange()
         else:
             color = discord.Color.green()
@@ -567,6 +573,16 @@ class AiChatCog(commands.Cog):
             ),
             inline=False,
         )
+        if s["month_limit"]:
+            embed.add_field(
+                name=l10n.get("ai_status_month_field", lang),
+                value=(
+                    f"`{_bar(s['month_pct'])}` {s['month_pct']:.1f} %\n"
+                    f"**${s['month_used']:.4f}** / ${s['month_limit']:.2f} · "
+                    + l10n.get("ai_status_month_reset", lang, reset=s["month_reset"])
+                ),
+                inline=False,
+            )
         embed.add_field(
             name=l10n.get("ai_status_user_field", lang),
             value=(
