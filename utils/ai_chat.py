@@ -316,46 +316,125 @@ async def list_available_models() -> Optional[set[str]]:
 
 
 # ── Budget-Tracking ───────────────────────────────────────────────────────────
-
-def get_global_cost_today() -> float:
-    """Gibt die bisherigen globalen Kosten für heute (UTC) zurück."""
-    with _db() as con:
-        row = con.execute(
-            "SELECT cost_usd FROM ai_chat_budget WHERE date=? AND user_id=0",
-            (_today(),)
-        ).fetchone()
-    return row[0] if row else 0.0
-
+# Limits (alle global außer dem Personen-Tageslimit), geprüft in dieser Reihenfolge:
+#   Jahr  AI_CHAT_YEARLY_BUDGET_USD (+ Erhöhungen „year“), Reset 1. Januar 00:00 UTC
+#   Monat AI_CHAT_MONTHLY_BUDGET_USD, 0 = aus (+ Erhöhungen „month“), Reset am 1. 00:00 UTC
+#   Tag   AI_CHAT_DAILY_BUDGET_USD (+ Erhöhungen „day“)
+#   Person AI_CHAT_USER_DAILY_BUDGET_USD, darüber hinaus nur mit Gutschrift (ai_chat_user_credit)
+# Gezählt wird über die globale Zeile user_id=0 in ai_chat_budget (Tageswerte).
 
 def _month() -> str:
     """Aktueller UTC-Monat als YYYY-MM."""
     return datetime.now(timezone.utc).strftime("%Y-%m")
 
 
-def get_global_cost_month() -> float:
-    """Globale Kosten des laufenden UTC-Monats (Summe der Tageswerte, user_id=0)."""
+def _year() -> str:
+    return datetime.now(timezone.utc).strftime("%Y")
+
+
+def _period_key(scope: str) -> str:
+    return {"day": _today(), "month": _month(), "year": _year()}[scope]
+
+
+def _sum_global(prefix: str) -> float:
     with _db() as con:
-        row = con.execute(
-            "SELECT COALESCE(SUM(cost_usd), 0) FROM ai_chat_budget WHERE user_id=0 AND date LIKE ?",
-            (_month() + "-%",)
-        ).fetchone()
+        row = con.execute("SELECT COALESCE(SUM(cost_usd), 0) FROM ai_chat_budget WHERE user_id=0 AND date LIKE ?",
+                          (prefix + "%",)).fetchone()
     return float(row[0] or 0.0)
 
 
+def get_global_cost_today() -> float:
+    """Gibt die bisherigen globalen Kosten für heute (UTC) zurück."""
+    return _sum_global(_today())
+
+
+def get_global_cost_month() -> float:
+    """Globale Kosten des laufenden UTC-Monats (Summe der Tageswerte, user_id=0)."""
+    return _sum_global(_month() + "-")
+
+
+def get_global_cost_year() -> float:
+    """Globale Kosten des laufenden UTC-Jahres."""
+    return _sum_global(_year() + "-")
+
+
+def budget_extra(scope: str, key: str | None = None) -> float:
+    """Summe der einmaligen Erhöhungen eines globalen Limits für den (laufenden) Zeitraum."""
+    try:
+        with _db() as con:
+            row = con.execute("SELECT COALESCE(SUM(amount_usd), 0) FROM ai_chat_budget_extra "
+                              "WHERE scope=? AND period_key=?", (scope, key or _period_key(scope))).fetchone()
+        return float(row[0] or 0.0)
+    except sqlite3.OperationalError:          # Tabelle noch nicht angelegt (alter Stand)
+        return 0.0
+
+
+def add_budget_extra(scope: str, amount: float, note: str = "", by: str = "") -> str:
+    """Erhöht ein globales Limit einmalig für den laufenden Zeitraum. Gibt den Zeitraum zurück."""
+    if scope not in ("day", "month", "year"):
+        raise ValueError(scope)
+    key = _period_key(scope)
+    with _db() as con:
+        con.execute("INSERT INTO ai_chat_budget_extra (scope, period_key, amount_usd, note, granted_by) "
+                    "VALUES (?,?,?,?,?)", (scope, key, float(amount), note or None, str(by) or None))
+    return key
+
+
+def daily_limit() -> float:
+    return cfg.AI_CHAT_DAILY_BUDGET_USD + budget_extra("day")
+
+
+def yearly_limit() -> float | None:
+    """Jahreslimit inkl. Erhöhungen, None = kein Jahreslimit."""
+    if cfg.AI_CHAT_YEARLY_BUDGET_USD <= 0:
+        return None
+    return cfg.AI_CHAT_YEARLY_BUDGET_USD + budget_extra("year")
+
+
+def monthly_limit() -> float | None:
+    """Wirksames Monatslimit inkl. Erhöhungen, None = kein Monatslimit (AI_CHAT_MONTHLY_BUDGET_USD=0)."""
+    if cfg.AI_CHAT_MONTHLY_BUDGET_USD <= 0:
+        return None
+    return cfg.AI_CHAT_MONTHLY_BUDGET_USD + budget_extra("month")
+
+
+def year_exhausted(estimated_cost: float = 0.0) -> bool:
+    yl = yearly_limit()
+    return bool(yl is not None and get_global_cost_year() + estimated_cost > yl)
+
+
 def month_exhausted(estimated_cost: float = 0.0) -> bool:
-    """Reicht das globale Monatsbudget nicht mehr? (False, wenn kein Monatslimit gesetzt ist)"""
-    limit = cfg.AI_CHAT_MONTHLY_BUDGET_USD
-    return bool(limit > 0 and get_global_cost_month() + estimated_cost > limit)
+    """Reicht das globale Monatsbudget nicht mehr? (False, wenn kein Monatslimit gilt)"""
+    ml = monthly_limit()
+    return bool(ml is not None and get_global_cost_month() + estimated_cost > ml)
+
+
+def budget_scope(estimated_cost: float) -> str:
+    """Welches globale Limit greift zuerst? year | month | day (Tag = auch persönlich)."""
+    if year_exhausted(estimated_cost):
+        return "year"
+    if month_exhausted(estimated_cost):
+        return "month"
+    return "day"
+
+
+def _berlin_reset(dt_utc: datetime) -> str:
+    from utils.timez import BERLIN
+    local = dt_utc.astimezone(BERLIN)
+    tz = "MESZ" if local.dst() else "MEZ"
+    return f"00:00 UTC / {local.strftime('%H:%M')} {tz} ({dt_utc.strftime('%d.%m.%Y')})"
 
 
 def _month_reset_str() -> str:
     """Nächster Monatsreset (1. des Folgemonats, 00:00 UTC) mit Berliner Zeit."""
-    from utils.timez import BERLIN
     now = datetime.now(timezone.utc)
     first = (now.replace(day=1, hour=0, minute=0, second=0, microsecond=0) + timedelta(days=32)).replace(day=1)
-    local = first.astimezone(BERLIN)
-    tz = "MESZ" if local.dst() else "MEZ"
-    return f"00:00 UTC / {local.strftime('%H:%M')} {tz} ({first.strftime('%d.%m.%Y')})"
+    return _berlin_reset(first)
+
+
+def _year_reset_str() -> str:
+    now = datetime.now(timezone.utc)
+    return _berlin_reset(datetime(now.year + 1, 1, 1, tzinfo=timezone.utc))
 
 
 def get_user_cost_today(user_id: int) -> float:
@@ -368,13 +447,92 @@ def get_user_cost_today(user_id: int) -> float:
     return row[0] if row else 0.0
 
 
+# ── Gutschriften (über das persönliche Tageslimit hinaus, bis verbraucht) ─────
+
+def credit_remaining(user_id: int) -> float:
+    try:
+        with _db() as con:
+            row = con.execute("SELECT COALESCE(SUM(remaining_usd), 0) FROM ai_chat_user_credit "
+                              "WHERE user_id=? AND revoked=0 AND remaining_usd > 0", (int(user_id),)).fetchone()
+        return float(row[0] or 0.0)
+    except sqlite3.OperationalError:
+        return 0.0
+
+
+def grant_credit(user_id: int, amount: float, note: str = "", by: str = "") -> int:
+    with _db() as con:
+        cur = con.execute("INSERT INTO ai_chat_user_credit (user_id, amount_usd, remaining_usd, note, granted_by) "
+                          "VALUES (?,?,?,?,?)", (int(user_id), float(amount), float(amount), note or None,
+                                                 str(by) or None))
+        return int(cur.lastrowid)
+
+
+def list_credits(open_only: bool = True) -> list[dict]:
+    sql = ("SELECT id, user_id, amount_usd, remaining_usd, note, created_at, used_up_at, revoked "
+           "FROM ai_chat_user_credit")
+    if open_only:
+        sql += " WHERE revoked=0 AND remaining_usd > 0"
+    with _db() as con:
+        con.row_factory = sqlite3.Row
+        return [dict(r) for r in con.execute(sql + " ORDER BY id DESC LIMIT 50").fetchall()]
+
+
+def revoke_credit(credit_id: int) -> bool:
+    with _db() as con:
+        cur = con.execute("UPDATE ai_chat_user_credit SET revoked=1, notified=1 WHERE id=? AND revoked=0",
+                          (int(credit_id),))
+        return cur.rowcount > 0
+
+
+def _consume_credit(con, user_id: int, used_before: float, cost: float) -> None:
+    """Zieht den Teil der Kosten, der über dem persönlichen Tageslimit liegt, von Gutschriften ab
+    (älteste zuerst). Leere Gutschriften bekommen used_up_at; die PN dazu verschickt der Cog."""
+    limit = cfg.AI_CHAT_USER_DAILY_BUDGET_USD
+    over = max(0.0, used_before + cost - limit) - max(0.0, used_before - limit)
+    if over <= 0:
+        return
+    try:
+        rows = con.execute("SELECT id, remaining_usd FROM ai_chat_user_credit WHERE user_id=? AND revoked=0 "
+                           "AND remaining_usd > 0 ORDER BY id", (int(user_id),)).fetchall()
+    except sqlite3.OperationalError:
+        return
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    for cid, rem in rows:
+        if over <= 0:
+            break
+        take = min(rem, over)
+        over -= take
+        left = round(rem - take, 6)
+        con.execute("UPDATE ai_chat_user_credit SET remaining_usd=?, used_up_at=? WHERE id=?",
+                    (max(0.0, left), now if left <= 1e-6 else None, cid))
+
+
+def credits_used_up_unnotified() -> list[dict]:
+    """Verbrauchte Gutschriften, zu denen noch keine PN rausging."""
+    try:
+        with _db() as con:
+            con.row_factory = sqlite3.Row
+            return [dict(r) for r in con.execute(
+                "SELECT id, user_id, amount_usd FROM ai_chat_user_credit WHERE used_up_at IS NOT NULL "
+                "AND notified=0 AND revoked=0").fetchall()]
+    except sqlite3.OperationalError:
+        return []
+
+
+def mark_credit_notified(credit_id: int) -> None:
+    with _db() as con:
+        con.execute("UPDATE ai_chat_user_credit SET notified=1 WHERE id=?", (int(credit_id),))
+
+
 def add_cost(user_id: int, cost: float) -> None:
     """
     Addiert Kosten zum globalen Budget (user_id=0) und zum User-Budget.
     Wird NACH dem API-Call mit den tatsächlichen Kosten aufgerufen.
+    Liegt der User dabei über seinem Tageslimit, wird der Überhang von Gutschriften abgezogen.
     """
     today = _today()
     now   = datetime.now(timezone.utc)
+    used_before = get_user_cost_today(user_id) if user_id else 0.0
     with _db() as con:
         for uid in (0, user_id):
             con.execute(
@@ -384,6 +542,8 @@ def add_cost(user_id: int, cost: float) -> None:
                    DO UPDATE SET cost_usd = cost_usd + excluded.cost_usd""",
                 (today, uid, cost),
             )
+        if user_id and user_id != 0:
+            _consume_credit(con, user_id, used_before, cost)
         # Historisches Ausgaben-Ledger pro User (Tag/Woche/Monat/Jahr).
         # Nur echte User (nicht der globale Sammel-Eintrag user_id=0).
         if user_id and user_id != 0:
@@ -441,37 +601,45 @@ def _reset_time_str() -> str:
 
 def check_budget(user_id: int, estimated_cost: float, lang: str = "en") -> tuple[bool, str]:
     """
-    Prüft ob globales und User-Budget ausreichen.
+    Prüft Jahres-, Monats-, globales Tages- und persönliches Budget (inkl. Gutschrift).
 
     Returns:
         (True, "")                falls Budget OK
         (False, Fehlermeldung)    falls Budget erschoepft
     """
+    yl = yearly_limit()
+    if yl is not None and get_global_cost_year() + estimated_cost > yl:
+        return False, l10n.get("ai_budget_year_exhausted", lang, limit=yl,
+                               remaining=max(0.0, yl - get_global_cost_year()),
+                               estimated=estimated_cost, reset=_year_reset_str())
+    ml = monthly_limit()
+    if ml is not None and get_global_cost_month() + estimated_cost > ml:
+        return False, l10n.get("ai_budget_month_exhausted", lang, limit=ml,
+                               remaining=max(0.0, ml - get_global_cost_month()),
+                               estimated=estimated_cost, reset=_month_reset_str())
+
     global_used = get_global_cost_today()
     user_used   = get_user_cost_today(user_id)
     reset_str   = _reset_time_str()
+    dl = daily_limit()
 
-    if month_exhausted(estimated_cost):
-        limit = cfg.AI_CHAT_MONTHLY_BUDGET_USD
-        return False, l10n.get(
-            "ai_budget_month_exhausted", lang,
-            limit=limit, remaining=max(0.0, limit - get_global_cost_month()),
-            estimated=estimated_cost, reset=_month_reset_str(),
-        )
-
-    if global_used + estimated_cost > cfg.AI_CHAT_DAILY_BUDGET_USD:
-        remaining = max(0.0, cfg.AI_CHAT_DAILY_BUDGET_USD - global_used)
+    if global_used + estimated_cost > dl:
+        remaining = max(0.0, dl - global_used)
         return False, l10n.get(
             "ai_budget_global_exhausted", lang,
-            limit=cfg.AI_CHAT_DAILY_BUDGET_USD, remaining=remaining,
+            limit=dl, remaining=remaining,
             estimated=estimated_cost, reset=reset_str,
         )
 
-    if user_used + estimated_cost > cfg.AI_CHAT_USER_DAILY_BUDGET_USD:
-        remaining = max(0.0, cfg.AI_CHAT_USER_DAILY_BUDGET_USD - user_used)
+    user_limit = cfg.AI_CHAT_USER_DAILY_BUDGET_USD
+    if user_used + estimated_cost > user_limit:
+        credit = credit_remaining(user_id)
+        if user_used + estimated_cost - max(user_used, user_limit) <= credit:
+            return True, ""                      # Gutschrift deckt den Überhang
+        remaining = max(0.0, user_limit - user_used) + credit
         return False, l10n.get(
             "ai_budget_user_exhausted", lang,
-            limit=cfg.AI_CHAT_USER_DAILY_BUDGET_USD, remaining=remaining,
+            limit=user_limit, remaining=remaining,
             estimated=estimated_cost, reset=reset_str,
         )
 
@@ -482,21 +650,28 @@ def get_budget_status(user_id: int) -> dict:
     """Gibt eine Zusammenfassung des aktuellen Budget-Status zurück."""
     global_used = get_global_cost_today()
     user_used   = get_user_cost_today(user_id)
-    m_limit = cfg.AI_CHAT_MONTHLY_BUDGET_USD
-    m_used  = get_global_cost_month() if m_limit > 0 else 0.0
+    dl = daily_limit()
+    ml = monthly_limit()
+    yl = yearly_limit()
+    m_used = get_global_cost_month() if ml is not None else 0.0
+    y_used = get_global_cost_year() if yl is not None else 0.0
     return {
-        "month_used":   m_used,
-        "month_limit":  m_limit if m_limit > 0 else None,
-        "month_pct":    (m_used / m_limit * 100) if m_limit > 0 else 0.0,
-        "month_reset":  _month_reset_str() if m_limit > 0 else None,
         "global_used":  global_used,
-        "global_limit": cfg.AI_CHAT_DAILY_BUDGET_USD,
-        "global_pct":   (global_used / cfg.AI_CHAT_DAILY_BUDGET_USD * 100)
-                         if cfg.AI_CHAT_DAILY_BUDGET_USD else 0.0,
+        "global_limit": dl,
+        "global_pct":   (global_used / dl * 100) if dl else 0.0,
         "user_used":    user_used,
         "user_limit":   cfg.AI_CHAT_USER_DAILY_BUDGET_USD,
         "user_pct":     (user_used / cfg.AI_CHAT_USER_DAILY_BUDGET_USD * 100)
                          if cfg.AI_CHAT_USER_DAILY_BUDGET_USD else 0.0,
+        "user_credit":  credit_remaining(user_id),
+        "month_used":   m_used,
+        "month_limit":  ml,
+        "month_pct":    (m_used / ml * 100) if ml else 0.0,
+        "month_reset":  _month_reset_str() if ml is not None else None,
+        "year_used":    y_used,
+        "year_limit":   yl,
+        "year_pct":     (y_used / yl * 100) if yl else 0.0,
+        "year_reset":   _year_reset_str() if yl is not None else None,
     }
 
 
@@ -790,7 +965,7 @@ async def chat(
             add_cost(user_id, precheck_cost)   # bereits verbrauchte Haiku-Vorklassifikation abrechnen
         return {"ok": False, "answer": budget_msg, "cost": precheck_cost,
                 "history": [], "is_error": False,
-                "budget_exceeded": True, "budget_scope": "month" if month_exhausted(estimated) else "day",
+                "budget_exceeded": True, "budget_scope": budget_scope(estimated),
                 "estimated": estimated, "model": model}
 
     # 6. API-Call. Prompt-Caching NUR bei Reply-Fortsetzung (aktives Gespraech):
