@@ -179,6 +179,32 @@ CREATE TABLE IF NOT EXISTS ai_chat_budget (
     PRIMARY KEY (date, user_id)
 );
 
+-- KI-Chat: einmalige Erhöhung der GLOBALEN Limits für den laufenden Zeitraum
+-- (scope day|month|year, period_key = YYYY-MM-DD | YYYY-MM | YYYY). Verfällt mit dem Zeitraum.
+CREATE TABLE IF NOT EXISTS ai_chat_budget_extra (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope      TEXT    NOT NULL,
+    period_key TEXT    NOT NULL,
+    amount_usd REAL    NOT NULL,
+    note       TEXT,
+    granted_by TEXT,
+    created_at TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+-- KI-Chat: Gutschrift für eine Person über ihr persönliches Tageslimit hinaus, gilt bis verbraucht.
+CREATE TABLE IF NOT EXISTS ai_chat_user_credit (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL,
+    amount_usd    REAL    NOT NULL,
+    remaining_usd REAL    NOT NULL,
+    note          TEXT,
+    granted_by    TEXT,
+    created_at    TEXT    NOT NULL DEFAULT (datetime('now')),
+    used_up_at    TEXT,
+    notified      INTEGER NOT NULL DEFAULT 0,
+    revoked       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ai_credit_user ON ai_chat_user_credit (user_id);
+
 -- KI-Chat: Konversations-Historie (Key: Discord-Message-ID der Bot-Antwort)
 CREATE TABLE IF NOT EXISTS ai_chat_history (
     message_id   INTEGER PRIMARY KEY,

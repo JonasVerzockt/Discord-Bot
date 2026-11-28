@@ -28,6 +28,7 @@ Konversations-Fortsetzung:
 Slash-Commands:
   /ai_status  – Zeigt globales + eigenes Tagesbudget (ephemeral)
   /ai_reset   – (Admin) Budget eines Users oder global zurücksetzen
+  /ai_budget  – (nur Betreiber, BOARD_OWNER_ID) Status, Gutschriften, globale Limits einmalig erhöhen
 """
 
 import asyncio
@@ -100,7 +101,8 @@ def _resolve_model_meta(model_id: str) -> dict:
 
 def retry_hint_key(result: dict) -> str:
     """Hinweis nach Budget-Stopp: beim Monatslimit nicht „morgen“, sondern „ab dem 1.“."""
-    return "ai_budget_retry_hint_month" if result.get("budget_scope") == "month" else "ai_budget_retry_hint"
+    return {"month": "ai_budget_retry_hint_month", "year": "ai_budget_retry_hint_year"}.get(
+        result.get("budget_scope"), "ai_budget_retry_hint")
 
 
 def _model_footer(model_id: str, lang: str) -> str:
@@ -211,6 +213,7 @@ class AiChatCog(commands.Cog):
         # Hintergrundtasks starten
         self.cleanup_loop.start()
         self.shop_data_loop.start()
+        self.credit_notice_loop.start()
         logger.info("✅ AiChatCog geladen")
 
     @commands.Cog.listener()
@@ -267,6 +270,32 @@ class AiChatCog(commands.Cog):
     def cog_unload(self) -> None:
         self.cleanup_loop.cancel()
         self.shop_data_loop.cancel()
+        self.credit_notice_loop.cancel()
+
+    # ── Hintergrundtask: PN, wenn eine Gutschrift verbraucht ist ─────────────
+
+    @tasks.loop(minutes=5)
+    async def credit_notice_loop(self) -> None:
+        await self.send_credit_notices()
+
+    async def send_credit_notices(self) -> int:
+        """Schickt je verbrauchter Gutschrift einmal eine PN (auch bei gesperrten DMs als erledigt markiert)."""
+        from utils.ai_chat import credits_used_up_unnotified, mark_credit_notified
+        sent = 0
+        for c in credits_used_up_unnotified():
+            try:
+                user = self.bot.get_user(int(c["user_id"])) or await self.bot.fetch_user(int(c["user_id"]))
+                lang = await get_user_lang(self.bot, c["user_id"], None)
+                await user.send(l10n.get("ai_credit_used_dm", lang, amount=c["amount_usd"]))
+                sent += 1
+            except Exception as e:
+                logger.info("🤖 [AI-Chat] Gutschrift-PN an %s nicht möglich: %s", c["user_id"], e)
+            mark_credit_notified(c["id"])
+        return sent
+
+    @credit_notice_loop.before_loop
+    async def _before_credit_notice(self) -> None:
+        await self.bot.wait_until_ready()
 
     # ── Hintergrundtask: abgelaufene Konversationen löschen ──────────────────
 
@@ -552,7 +581,7 @@ class AiChatCog(commands.Cog):
         lang = await get_user_lang(self.bot, ctx.author.id, ctx.guild_id)
         s = get_budget_status(ctx.author.id)
 
-        worst = max(s["global_pct"], s["user_pct"], s["month_pct"])
+        worst = max(s["global_pct"], s["user_pct"], s["month_pct"], s["year_pct"])
         if worst >= 90:
             color = discord.Color.red()
         elif worst >= 70:
@@ -573,6 +602,16 @@ class AiChatCog(commands.Cog):
             ),
             inline=False,
         )
+        if s["year_limit"]:
+            embed.add_field(
+                name=l10n.get("ai_status_year_field", lang),
+                value=(
+                    f"`{_bar(s['year_pct'])}` {s['year_pct']:.1f} %\n"
+                    f"**${s['year_used']:.4f}** / ${s['year_limit']:.2f} · "
+                    + l10n.get("ai_status_month_reset", lang, reset=s["year_reset"])
+                ),
+                inline=False,
+            )
         if s["month_limit"]:
             embed.add_field(
                 name=l10n.get("ai_status_month_field", lang),
@@ -591,6 +630,9 @@ class AiChatCog(commands.Cog):
             ),
             inline=False,
         )
+        if s["user_credit"] > 0:
+            embed.add_field(name=l10n.get("ai_status_credit_field", lang),
+                            value=f"**${s['user_credit']:.4f}**", inline=False)
         await ctx.respond(embed=embed, ephemeral=True)
 
     @discord.slash_command(
@@ -665,6 +707,127 @@ class AiChatCog(commands.Cog):
                 ephemeral=True,
             )
 
+
+    # ── /ai_budget (nur Betreiber) ────────────────────────────────────────────
+    ai_budget = discord.SlashCommandGroup(
+        "ai_budget", "🔒 [Owner] AI budget: status, credits, raise global limits once",
+        description_localizations={"de": "🔒 [Betreiber] KI-Budget: Status, Gutschriften, globale Limits einmalig erhöhen"},
+        default_member_permissions=discord.Permissions(administrator=True),
+    )
+
+    async def _owner(self, ctx) -> bool:
+        if cfg.BOARD_OWNER_ID and ctx.author.id == cfg.BOARD_OWNER_ID:
+            return True
+        await ctx.respond("❌ Nur für den Betreiber (BOARD_OWNER_ID).", ephemeral=True)
+        return False
+
+    @ai_budget.command(name="status", description="All AI budgets with raises and open credits",
+                       description_localizations={"de": "Alle KI-Budgets mit Erhöhungen und offenen Gutschriften"})
+    async def ai_budget_status(self, ctx: discord.ApplicationContext) -> None:
+        if not await self._owner(ctx):
+            return
+        await ctx.respond(budget_overview_text(), ephemeral=True)
+
+    @ai_budget.command(name="gutschrift", description="Give a user extra budget once (beyond their daily limit)",
+                       description_localizations={"de": "Einer Person einmalig Budget über ihr Tageslimit hinaus geben"})
+    async def ai_budget_credit(
+        self, ctx: discord.ApplicationContext,
+        user: discord.Option(discord.User, "Who gets the credit", description_localizations={"de": "Wer die Gutschrift bekommt"}),  # type: ignore[valid-type]
+        betrag: discord.Option(float, "Amount in USD", description_localizations={"de": "Betrag in USD"}, min_value=0.01, max_value=50.0),  # type: ignore[valid-type]
+        notiz: discord.Option(str, "Note (only for you)", description_localizations={"de": "Notiz (nur für dich)"}, required=False, default=""),  # type: ignore[valid-type]
+    ) -> None:
+        if not await self._owner(ctx):
+            return
+        from utils.ai_chat import grant_credit, credit_remaining
+        cid = grant_credit(user.id, betrag, notiz, ctx.author.id)
+        dm = "✅ PN verschickt"
+        try:
+            lang = await get_user_lang(self.bot, user.id, None)
+            await user.send(l10n.get("ai_credit_granted_dm", lang, amount=betrag))
+        except Exception:
+            dm = "⚠️ PN nicht möglich (DMs gesperrt)"
+        await ctx.respond(f"🎁 Gutschrift #{cid}: **${betrag:.2f}** für {user.mention}. "
+                          f"Offen gesamt: ${credit_remaining(user.id):.2f}. {dm}", ephemeral=True)
+
+    @ai_budget.command(name="gutschriften", description="List open credits",
+                       description_localizations={"de": "Offene Gutschriften anzeigen"})
+    async def ai_budget_credits(self, ctx: discord.ApplicationContext) -> None:
+        if not await self._owner(ctx):
+            return
+        from utils.ai_chat import list_credits
+        rows = list_credits(open_only=True)
+        if not rows:
+            await ctx.respond("Keine offenen Gutschriften.", ephemeral=True)
+            return
+        lines = [f"#{r['id']} <@{r['user_id']}>: ${r['remaining_usd']:.4f} von ${r['amount_usd']:.2f}"
+                 f" ({r['created_at'][:10]}){' · ' + r['note'] if r['note'] else ''}" for r in rows]
+        await ctx.respond("\n".join(lines)[:1990], ephemeral=True)
+
+    @ai_budget.command(name="gutschrift_entfernen", description="Revoke an open credit",
+                       description_localizations={"de": "Offene Gutschrift widerrufen"})
+    async def ai_budget_credit_revoke(
+        self, ctx: discord.ApplicationContext,
+        nummer: discord.Option(int, "Credit number (#)", description_localizations={"de": "Nummer der Gutschrift (#)"}, min_value=1),  # type: ignore[valid-type]
+    ) -> None:
+        if not await self._owner(ctx):
+            return
+        from utils.ai_chat import revoke_credit
+        ok = revoke_credit(nummer)
+        await ctx.respond(f"🗑️ Gutschrift #{nummer} widerrufen." if ok else f"❌ Keine offene Gutschrift #{nummer}.",
+                          ephemeral=True)
+
+    @ai_budget.command(name="erhoehen", description="Raise a global limit once for the current period",
+                       description_localizations={"de": "Globales Limit einmalig für den laufenden Zeitraum erhöhen"})
+    async def ai_budget_raise(
+        self, ctx: discord.ApplicationContext,
+        zeitraum: discord.Option(str, "Which limit", description_localizations={"de": "Welches Limit"},  # type: ignore[valid-type]
+                                 choices=[discord.OptionChoice("today", "day", name_localizations={"de": "heute"}),
+                                          discord.OptionChoice("this month", "month", name_localizations={"de": "dieser Monat"}),
+                                          discord.OptionChoice("this year", "year", name_localizations={"de": "dieses Jahr"})]),
+        betrag: discord.Option(float, "Amount in USD", description_localizations={"de": "Betrag in USD"}, min_value=0.01, max_value=500.0),  # type: ignore[valid-type]
+        notiz: discord.Option(str, "Note", description_localizations={"de": "Notiz"}, required=False, default=""),  # type: ignore[valid-type]
+    ) -> None:
+        if not await self._owner(ctx):
+            return
+        from utils.ai_chat import add_budget_extra
+        base = {"day": cfg.AI_CHAT_DAILY_BUDGET_USD, "month": cfg.AI_CHAT_MONTHLY_BUDGET_USD,
+                "year": cfg.AI_CHAT_YEARLY_BUDGET_USD}[zeitraum]
+        if zeitraum != "day" and base <= 0:
+            env = "AI_CHAT_MONTHLY_BUDGET_USD" if zeitraum == "month" else "AI_CHAT_YEARLY_BUDGET_USD"
+            await ctx.respond(f"ℹ️ Dieses Limit ist aus ({env}=0) – eine Erhöhung hätte keine Wirkung.",
+                              ephemeral=True)
+            return
+        key = add_budget_extra(zeitraum, betrag, notiz, ctx.author.id)
+        label = {"day": "Tageslimit", "month": "Monatslimit", "year": "Jahreslimit"}[zeitraum]
+        await ctx.respond(f"⬆️ {label} für **{key}** um **${betrag:.2f}** erhöht.\n\n" + budget_overview_text(),
+                          ephemeral=True)
+
+
+def budget_overview_text() -> str:
+    """Übersicht aller Limits für den Betreiber (Grundwert, Erhöhung, Verbrauch)."""
+    from utils import ai_chat as A
+    lines = ["💰 **KI-Budget**"]
+    yl = A.yearly_limit()
+    if yl is not None:
+        ex = A.budget_extra("year")
+        lines.append(f"🗓️ Jahr {A._year()}: ${A.get_global_cost_year():.2f} / ${yl:.2f}"
+                     + (f" (Grundwert ${cfg.AI_CHAT_YEARLY_BUDGET_USD:.2f} + ${ex:.2f})" if ex else ""))
+    else:
+        lines.append("🗓️ Jahr: kein Limit")
+    ml = A.monthly_limit()
+    if ml is not None:
+        ex = A.budget_extra("month")
+        lines.append(f"📅 Monat {A._month()}: ${A.get_global_cost_month():.2f} / ${ml:.2f}"
+                     + (f" (Grundwert ${cfg.AI_CHAT_MONTHLY_BUDGET_USD:.2f} + ${ex:.2f})" if ex else ""))
+    else:
+        lines.append("📅 Monat: kein Limit")
+    ex = A.budget_extra("day")
+    lines.append(f"🌍 Heute: ${A.get_global_cost_today():.4f} / ${A.daily_limit():.2f}"
+                 + (f" (Grundwert ${cfg.AI_CHAT_DAILY_BUDGET_USD:.2f} + ${ex:.2f})" if ex else ""))
+    lines.append(f"👤 Pro Person und Tag: ${cfg.AI_CHAT_USER_DAILY_BUDGET_USD:.2f}")
+    open_ = A.list_credits(open_only=True)
+    lines.append(f"🎁 Offene Gutschriften: {len(open_)} (zusammen ${sum(c['remaining_usd'] for c in open_):.2f})")
+    return "\n".join(lines)
 
 def setup(bot: discord.Bot) -> None:
     bot.add_cog(AiChatCog(bot))

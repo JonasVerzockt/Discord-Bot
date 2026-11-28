@@ -38,7 +38,7 @@ LOG_DIR = Path(os.getenv("LOG_DIR", str(BASE_DIR / "logs")))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Bot-Version – wird im Discord-Status vor den Sprüchen angezeigt (Schema x.y.z).
-VERSION = "5.2.9"
+VERSION = "5.3.0"
 
 # Discord
 DISCORD_TOKEN     = os.getenv("DISCORD_TOKEN")
@@ -150,6 +150,8 @@ AI_CHAT_DAILY_BUDGET_USD      = float(os.getenv("AI_CHAT_DAILY_BUDGET_USD",     
 AI_CHAT_USER_DAILY_BUDGET_USD = float(os.getenv("AI_CHAT_USER_DAILY_BUDGET_USD", "0.10"))
 # Globales Monatsbudget in USD (alle zusammen, Reset am 1. um 00:00 UTC). 0 = kein Monatslimit.
 AI_CHAT_MONTHLY_BUDGET_USD    = float(os.getenv("AI_CHAT_MONTHLY_BUDGET_USD",    "0") or "0")
+# Globales Jahresbudget in USD (Reset 1. Januar 00:00 UTC). 0 = kein Jahreslimit.
+AI_CHAT_YEARLY_BUDGET_USD     = float(os.getenv("AI_CHAT_YEARLY_BUDGET_USD",     "250") or "0")
 
 # Limits pro Anfrage (Schutz vor teuren Requests)
 AI_CHAT_MAX_INPUT_CHARS   = int(os.getenv("AI_CHAT_MAX_INPUT_CHARS",   "1500"))

@@ -453,6 +453,8 @@ async def collect(bot, uid, lang: str) -> dict:
                    "global_pct": int(min(100.0, round(b.get("global_pct", 0.0)))),
                    "month_pct": int(min(100.0, round(b.get("month_pct", 0.0)))),
                    "month_reset": b.get("month_reset"),
+                   "year_pct": int(min(100.0, round(b.get("year_pct", 0.0)))),
+                   "credit": round(b.get("user_credit", 0.0), 2),
                    "reset": _reset_time_str()}
     except Exception as e:
         logger.debug("konto ai: %s", e)
