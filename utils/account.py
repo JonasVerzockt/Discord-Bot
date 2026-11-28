@@ -451,6 +451,8 @@ async def collect(bot, uid, lang: str) -> dict:
         b = get_budget_status(int(uid))
         d["ai"] = {"pct": int(min(100.0, round(b.get("user_pct", 0.0)))),
                    "global_pct": int(min(100.0, round(b.get("global_pct", 0.0)))),
+                   "month_pct": int(min(100.0, round(b.get("month_pct", 0.0)))),
+                   "month_reset": b.get("month_reset"),
                    "reset": _reset_time_str()}
     except Exception as e:
         logger.debug("konto ai: %s", e)
