@@ -10,6 +10,7 @@ import asyncio
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+import discord
 import pytest
 
 import config as cfg
@@ -316,3 +317,12 @@ def test_raise_command_and_overview(budget, monkeypatch):
     asyncio.run(cog.ai_budget_raise.callback(cog, ctx, "month", 5.0, ""))
     out = ctx.sent[0]
     assert "Monatslimit" in out and "$15.00" in out and "+ $5.00" in out and "Jahr" in out and "Gutschriften" in out
+
+
+def test_ai_budget_visible_like_other_admin_commands():
+    """Sichtbar mit „Nachrichten verwalten“ (wie /ai_reset), ausführen nur der Betreiber."""
+    from cogs.ai_chat import AiChatCog
+    grp = AiChatCog.ai_budget
+    assert grp.default_member_permissions == discord.Permissions(manage_messages=True)
+    reset = AiChatCog.ai_reset
+    assert grp.default_member_permissions.value == reset.default_member_permissions.value
