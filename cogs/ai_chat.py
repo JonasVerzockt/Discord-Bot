@@ -712,7 +712,9 @@ class AiChatCog(commands.Cog):
     ai_budget = discord.SlashCommandGroup(
         "ai_budget", "🔒 [Owner] AI budget: status, credits, raise global limits once",
         description_localizations={"de": "🔒 [Betreiber] KI-Budget: Status, Gutschriften, globale Limits einmalig erhöhen"},
-        default_member_permissions=discord.Permissions(administrator=True),
+        # Sichtbar wie die anderen Admin-Befehle („Nachrichten verwalten“); ausführen darf trotzdem
+        # nur BOARD_OWNER_ID (Prüfung in jedem Unterbefehl, siehe _owner).
+        default_member_permissions=discord.Permissions(manage_messages=True),
     )
 
     async def _owner(self, ctx) -> bool:
