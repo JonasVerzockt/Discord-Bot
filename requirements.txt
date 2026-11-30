@@ -7,7 +7,7 @@
 py-cord==2.8.1
 
 # KI-Parser (Claude Haiku)
-anthropic==2.12.0
+anthropic==2.14.0
 
 # Google Sheets
 gspread==6.2.1
@@ -26,7 +26,7 @@ psutil==7.2.2
 python-dotenv==1.2.4
 
 # Lokalisierte Ländernamen (CLDR-Daten)
-Babel==2.18.0
+Babel==2.19.0
 
 # Voice (optional, unterdrückt discord voice-warning / behebt Voice-Fehlermeldungen)
 PyNaCl==1.6.2
