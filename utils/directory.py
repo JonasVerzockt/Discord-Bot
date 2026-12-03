@@ -207,8 +207,40 @@ def index(force: bool = False) -> dict:
 
 
 # ── Suche ─────────────────────────────────────────────────────────────────────
+_UNSPEC_WORDS = {"sp", "sp.", "spp", "spp.", "cf", "cf.", "aff", "aff.", "species"}
+_WORD = re.compile(r"[A-Za-zÄÖÜäöüß]+\.?")
+
+
+def _raw_binomial(text: str, genus: str | None = None) -> tuple[str, str] | None:
+    """(Gattung, Epitheton) aus einem Shop-Artnamen ohne canonical_species, z. B.
+    „Ant colony Acanthomyrmex glabfemoralis“ → ("Acanthomyrmex", "glabfemoralis"),
+    „Acanthomyrmex sp - Hormiga“ → ("Acanthomyrmex", "sp."). Mit genus: nur diese Gattung."""
+    toks = _WORD.findall(text or "")
+    for i, t in enumerate(toks[:-1]):
+        if genus:
+            if t.lower() != genus.lower():
+                continue
+        elif not t[:1].isupper() or len(t) < 4:
+            continue
+        ep = toks[i + 1]
+        if ep.lower() in _UNSPEC_WORDS:
+            return t.capitalize(), "sp."
+        if ep.islower() and len(ep.rstrip(".")) >= 3:
+            return t.capitalize(), ep.rstrip(".")
+        if genus:
+            return t.capitalize(), "sp."
+    return None
+
+
+def _unindexed_offers() -> list[dict]:
+    """Angebote, die nicht im Arten-Index stehen (kein oder unbestimmtes canonical_species)."""
+    return [o for sh in index()["shops"].values() for o in sh["offers"]
+            if not o["key"] or _is_unspecific(o["key"])]
+
+
 def find_species(query: str) -> dict | None:
-    """Exakter Treffer (auch über AntCat-Synonym) im Angebots-Index."""
+    """Exakter Treffer (auch über AntCat-Synonym) im Angebots-Index. Rückfall: Angebote ohne
+    canonical_species, deren Shop-Artname genau dieses Binomen enthält (Artenliste kennt es nicht)."""
     q = unslug(query).lower()
     idx = index()["species"]
     if q in idx:
@@ -220,16 +252,27 @@ def find_species(query: str) -> dict | None:
             return idx[c.lower()]
     except Exception:
         pass
-    return None
+    parts = q.split()
+    if len(parts) != 2 or parts[1] in _UNSPEC_WORDS:
+        return None
+    offers = [o for o in _unindexed_offers()
+              if (b := _raw_binomial(o["species"], parts[0])) and b[1].lower() == parts[1]]
+    if not offers:
+        return None
+    name = f"{parts[0].capitalize()} {parts[1]}"
+    return {"key": q, "name": name, "genus": name.split()[0], "offers": offers,
+            "shops": sorted({o["domain"] for o in offers}), "unlisted": True}
 
 
 def genus_overview(query: str) -> dict | None:
-    """Gattung statt Art abgefragt (ein Wort, z. B. „Acanthomyrmex“)? Dann:
+    """Gattung statt Art abgefragt („Acanthomyrmex“, auch „Acanthomyrmex sp.“)? Dann:
     {"genus", "species": [{name, shops, instock}], "unspecific": [Angebote ohne genaue Art],
-     "known": Gattung laut Artenliste bekannt}. None, wenn es keine Gattung ist."""
-    q = unslug(query).strip()
-    if not q or " " in q:
+     "known": Gattung laut Artenliste bekannt}. None, wenn es keine Gattung ist.
+    Angebote ohne canonical_species werden über den Shop-Artnamen der richtigen Art zugeordnet."""
+    words = unslug(query).strip().split()
+    if not words or any(w.lower() not in _UNSPEC_WORDS for w in words[1:]):
         return None
+    q = words[0]
     g = q.lower()
     try:
         from utils import species_catalog
@@ -239,13 +282,23 @@ def genus_overview(query: str) -> dict | None:
     if known and known.lower() != g:              # Synonym-Gattung → akzeptierter Name
         g = known.lower()
     idx = index()
-    sps = sorted(({"name": sp["name"], "shops": len(sp["shops"]),
-                   "instock": len({o["domain"] for o in sp["offers"] if o["in_stock"]})}
-                  for sp in idx["species"].values() if sp["genus"].lower() == g),
-                 key=lambda x: x["name"].lower())
-    unspec = [o for sh in idx["shops"].values() for o in sh["offers"]
-              if (o["key"] or o["species"].lower()).startswith(g + " ")
-              and (not o["key"] or _is_unspecific(o["key"]))]
+    per: dict[str, dict] = {}
+    for sp in idx["species"].values():
+        if sp["genus"].lower() == g:
+            per[sp["key"]] = {"name": sp["name"], "offers": list(sp["offers"])}
+    unspec = []
+    for o in _unindexed_offers():
+        b = _raw_binomial(o["species"], g)
+        if not b:
+            continue
+        if b[1] == "sp.":
+            unspec.append(o)
+            continue
+        k = f"{g} {b[1].lower()}"
+        per.setdefault(k, {"name": f"{b[0]} {b[1]}", "offers": []})["offers"].append(o)
+    sps = sorted(({"name": v["name"], "shops": len({o["domain"] for o in v["offers"]}),
+                   "instock": len({o["domain"] for o in v["offers"] if o["in_stock"]})}
+                  for v in per.values()), key=lambda x: x["name"].lower())
     if not sps and not unspec and not known:
         return None
     return {"genus": known or q.capitalize(), "species": sps, "unspecific": unspec, "known": bool(known)}
