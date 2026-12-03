@@ -223,6 +223,34 @@ def find_species(query: str) -> dict | None:
     return None
 
 
+def genus_overview(query: str) -> dict | None:
+    """Gattung statt Art abgefragt (ein Wort, z. B. „Acanthomyrmex“)? Dann:
+    {"genus", "species": [{name, shops, instock}], "unspecific": [Angebote ohne genaue Art],
+     "known": Gattung laut Artenliste bekannt}. None, wenn es keine Gattung ist."""
+    q = unslug(query).strip()
+    if not q or " " in q:
+        return None
+    g = q.lower()
+    try:
+        from utils import species_catalog
+        known = species_catalog.resolve_genus(q.capitalize())
+    except Exception:
+        known = None
+    if known and known.lower() != g:              # Synonym-Gattung → akzeptierter Name
+        g = known.lower()
+    idx = index()
+    sps = sorted(({"name": sp["name"], "shops": len(sp["shops"]),
+                   "instock": len({o["domain"] for o in sp["offers"] if o["in_stock"]})}
+                  for sp in idx["species"].values() if sp["genus"].lower() == g),
+                 key=lambda x: x["name"].lower())
+    unspec = [o for sh in idx["shops"].values() for o in sh["offers"]
+              if (o["key"] or o["species"].lower()).startswith(g + " ")
+              and (not o["key"] or _is_unspecific(o["key"]))]
+    if not sps and not unspec and not known:
+        return None
+    return {"genus": known or q.capitalize(), "species": sps, "unspecific": unspec, "known": bool(known)}
+
+
 def canonical_name(query: str) -> str | None:
     """Gültiger AntCat-Name, auch wenn die Art gerade nirgends angeboten wird."""
     try:

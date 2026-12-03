@@ -92,6 +92,30 @@ class _CardView(discord.ui.View):
             allowed_mentions=discord.AllowedMentions.none())
 
 
+_GENUS_MAX = 20
+
+
+def _genus_reply(ov: dict, lang: str) -> dict:
+    """Antwort auf /art mit einem Gattungsnamen: Arten im Angebot oder klare „nicht angeboten“-Meldung."""
+    g, sps, unspec = ov["genus"], ov["species"], ov["unspecific"]
+    if not sps and not unspec:
+        return {"content": l10n.get("dir_genus_none", lang, genus=g)}
+    e = discord.Embed(title=l10n.get("dir_genus_title", lang, genus=g), color=_COLOR)
+    e.description = l10n.get("dir_genus_summary", lang, n=len(sps),
+                             instock=sum(1 for x in sps if x["instock"]), u=len(unspec))
+    lines = []
+    for x in sps[:_GENUS_MAX]:
+        link = _board(f"/art/{quote(D.slug(x['name']))}")
+        nm = f"[{x['name']}](<{link}>)" if link else x["name"]
+        lines.append(l10n.get("dir_genus_line", lang, name=nm, shops=x["shops"], instock=x["instock"]))
+    if len(sps) > _GENUS_MAX:
+        lines.append(l10n.get("dir_more", lang, n=len(sps) - _GENUS_MAX))
+    if lines:
+        e.add_field(name=l10n.get("dir_genus_species_h", lang), value="\n".join(lines)[:1024], inline=False)
+    e.add_field(name="\u200b", value=l10n.get("dir_genus_hint", lang, genus=g), inline=False)
+    return {"embed": e}
+
+
 class DirectoryCog(commands.Cog, name="Directory"):
     def __init__(self, bot: discord.Bot):
         self.bot = bot
@@ -114,6 +138,10 @@ class DirectoryCog(commands.Cog, name="Directory"):
         await ensure_rates()
         sp = await asyncio.to_thread(D.find_species, name)
         if not sp:
+            ov = await asyncio.to_thread(D.genus_overview, name)
+            if ov:                                   # Gattung statt Art angefragt
+                await ctx.followup.send(**_genus_reply(ov, lang))
+                return
             canon = await asyncio.to_thread(D.canonical_name, name)
             key = "dir_art_not_offered" if canon else "dir_art_unknown"
             await ctx.followup.send(l10n.get(key, lang, name=canon or name))

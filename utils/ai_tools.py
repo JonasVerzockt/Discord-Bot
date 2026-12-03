@@ -183,7 +183,18 @@ async def run_tool(name: str, args: dict) -> str:
 # ── Art: Angebote, Preisverlauf, Saison ──────────────────────────────────────
 async def _tool_art(args: dict) -> str:
     view = args.get("ansicht") or "angebote"
-    sp = await _art(str(args.get("art", ""))[:80])
+    raw = str(args.get("art", ""))[:80]
+    if len(raw.split()) == 1:                        # Gattung statt Art (z. B. „Acanthomyrmex“)
+        ov = await asyncio.to_thread(D.genus_overview, raw)
+        if ov:
+            return _dump({"gattung": ov["genus"], "arten_im_angebot": len(ov["species"]),
+                          "arten": [{"art": x["name"], "shops": x["shops"], "shops_lagernd": x["instock"],
+                                     "board": _board(f"/art/{quote(D.slug(x['name']))}")} for x in ov["species"][:15]],
+                          "angebote_ohne_genaue_art": [{"shop": o["shop"], "titel": o["species"], "preis": D.fmt_price(o),
+                                                        "lagernd": o["in_stock"], "link": o["url"]}
+                                                       for o in ov["unspecific"][:8]],
+                          "hinweis": "Gattung angefragt – für Details eine der Arten mit ansicht abfragen"})
+    sp = await _art(raw)
     if not sp:
         canon = await asyncio.to_thread(D.canonical_name, str(args.get("art", "")))
         return _dump({"fehler": "Art wird derzeit in keinem erfassten Shop angeboten",
