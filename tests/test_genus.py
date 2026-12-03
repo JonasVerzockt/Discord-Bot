@@ -127,3 +127,69 @@ def test_ai_tool_art_genus(shops):
     assert out["angebote_ohne_genaue_art"][0]["shop"] == "Antomas"
     art = json.loads(asyncio.run(A.run_tool("art", {"art": "Acanthomyrmex glabfemoralis"})))
     assert art["art"] == "Acanthomyrmex glabfemoralis" and "gattung" not in art   # Art bleibt Art
+
+
+# ── Echter Fall: Angebote OHNE canonical_species (Art fehlt in der Artenliste) ─
+
+UNLISTED = {"_meta": {"fetched_at": "2026-12-03T08:00:00+00:00"},
+            "1": {"id": 1, "name": "Antomas", "country": "es", "url": "https://antomas.example", "products": [
+                _p(1, "Acanthomyrmex sp - Hormiga Cabezona"), _p(2, "acanthomyrmex sp")]},
+            "2": {"id": 2, "name": "My Home Nature", "country": "hk", "url": "https://mhn.example", "products": [
+                _p(3, "Ant colony Acanthomyrmex glabfemoralis"), _p(4, "Acanthomyrmex mizunoi", stock=False)]},
+            "3": {"id": 3, "name": "ShopDE", "country": "de", "url": "https://de.example", "products": [
+                _p(5, "Acanthomyrmex glabfemoralis"), _p(6, "Lasius niger", "Lasius niger")]}}
+
+
+@pytest.fixture()
+def unlisted(shops):
+    f = Path(os.environ["SHOPS_DATA_FILE"])
+    f.write_text(json.dumps(UNLISTED), encoding="utf-8")
+    D._cache.update(at=0.0, data=None)
+    yield
+
+
+def test_overview_reads_species_from_shop_names(unlisted):
+    ov = D.genus_overview("Acanthomyrmex")
+    assert [(x["name"], x["shops"], x["instock"]) for x in ov["species"]] == [
+        ("Acanthomyrmex glabfemoralis", 2, 2), ("Acanthomyrmex mizunoi", 1, 0)]
+    assert sorted(o["pid"] for o in ov["unspecific"]) == [1, 2]            # nur die echten „sp“
+
+
+def test_genus_with_sp_suffix(unlisted):
+    for q in ("acanthomyrmex sp.", "Acanthomyrmex sp", "Acanthomyrmex spp."):
+        ov = D.genus_overview(q)
+        assert ov and ov["genus"] == "Acanthomyrmex" and len(ov["species"]) == 2, q
+    assert D.genus_overview("Acanthomyrmex glabfemoralis") is None          # echte Art bleibt Art
+
+
+def test_art_finds_species_missing_from_catalog(unlisted):
+    sp = D.find_species("acanthomyrmex glabfemoralis")
+    assert sp and sp["name"] == "Acanthomyrmex glabfemoralis" and sp["unlisted"]
+    assert sp["shops"] == ["de.example", "mhn.example"] and len(sp["offers"]) == 2
+    assert D.find_species("Acanthomyrmex sp") is None
+    assert D.find_species("Acanthomyrmex gibtsnicht") is None
+    assert D.find_species("Lasius niger")["name"] == "Lasius niger"          # Index unverändert
+
+
+def test_raw_binomial():
+    assert D._raw_binomial("Ant colony Acanthomyrmex glabfemoralis", "acanthomyrmex") == ("Acanthomyrmex", "glabfemoralis")
+    assert D._raw_binomial("Acanthomyrmex sp - Hormiga", "Acanthomyrmex") == ("Acanthomyrmex", "sp.")
+    assert D._raw_binomial("ACANTHOMYRMEX Queen", "acanthomyrmex") == ("Acanthomyrmex", "sp.")
+    assert D._raw_binomial("Lasius niger", "acanthomyrmex") is None
+
+
+def test_art_command_for_unlisted_species(unlisted):
+    from cogs.directory import DirectoryCog
+
+    async def go():
+        from utils.db import init_db
+        bot = BS.FakeBot(asyncio.get_running_loop())
+        await init_db(bot)
+        cog = DirectoryCog.__new__(DirectoryCog)
+        cog.bot = bot
+        ctx = _Ctx()
+        await cog.art.callback(cog, ctx, "acanthomyrmex glabfemoralis")
+        await cog.art.callback(cog, ctx, "acanthomyrmex sp.")
+        return ctx.sent
+    sent = asyncio.run(go())
+    assert sent == ["🐜 Acanthomyrmex glabfemoralis", "🐜 Genus Acanthomyrmex"]
