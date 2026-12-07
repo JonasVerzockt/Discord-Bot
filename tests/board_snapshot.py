@@ -292,7 +292,7 @@ def _posts() -> list:
     a = {"csrf": _admin_csrf()}
     m = {"csrf": _member_csrf(MEMBER_ID)}
     o = {"csrf": _member_csrf(OWNER_ID)}
-    cap = {"captcha": "7", "captcha_sig": _sig("captcha", "7")}
+    cap = {"captcha": "7", "captcha_sig": f"{EXP}.snapshot.{_sig('captcha', '7', str(EXP), 'snapshot')}"}
     mapcsrf = {"X-Map-CSRF": _member_csrf(MEMBER_ID)}
     P = [
         ("guest", "/submit", {"title": "", "body": "x"}, None),

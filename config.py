@@ -38,7 +38,7 @@ LOG_DIR = Path(os.getenv("LOG_DIR", str(BASE_DIR / "logs")))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Bot-Version – wird im Discord-Status vor den Sprüchen angezeigt (Schema x.y.z).
-VERSION = "5.3.7"
+VERSION = "5.3.8"
 
 # Discord
 DISCORD_TOKEN     = os.getenv("DISCORD_TOKEN")
@@ -201,6 +201,11 @@ AI_CHAT_PUBLIC = os.getenv("AI_CHAT_PUBLIC", "false").lower() == "true"
 BOARD_ENABLED     = os.getenv("BOARD_ENABLED", "false").lower() == "true"
 BOARD_BIND        = os.getenv("BOARD_BIND", "127.0.0.1")   # nur lokal binden -> Caddy davor
 BOARD_PORT        = int(os.getenv("BOARD_PORT", "8080"))
+# Reverse-Proxys, deren X-Forwarded-For geglaubt wird (Standard: nur lokal, also Caddy/nginx
+# auf demselben Server). Von anderen Absendern wird der Header ignoriert (sonst könnte jeder
+# seine IP fälschen und Rate-Limits umgehen).
+BOARD_TRUSTED_PROXIES = {p.strip() for p in os.getenv("BOARD_TRUSTED_PROXIES", "127.0.0.1,::1").split(",")
+                         if p.strip()}
 # Öffentliche URL (für Links/Anzeige); darf zunächst leer sein.
 BOARD_PUBLIC_URL  = os.getenv("BOARD_PUBLIC_URL", "").strip().rstrip("/")
 # Optionaler Discord-Einladungslink (https://discord.gg/…) für den Kasten „Mitmachen“

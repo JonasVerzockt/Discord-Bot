@@ -36,7 +36,7 @@ from utils.health import _collect_health, _metrics_chip, _system_metrics
 from web.core.render import _render, _ver_key
 from web.core.security import (
     COOKIE_SECURE, _ADMIN_COOKIE, _admin_guard, _admin_ids, _admin_login_url, _csrf_token, _hmac, _ip,
-    _is_admin, _is_member, _rate, _safe_local_redirect, _VOTER_COOKIE,
+    _is_admin, _is_member, _MEMBER_COOKIE, _rate, _safe_local_redirect, _VOTER_COOKIE,
 )
 from utils.web_keys import BOT_KEY
 
@@ -178,6 +178,7 @@ async def h_login_form(req):
 async def h_logout(req):
     resp = web.HTTPFound("/")
     resp.del_cookie(_ADMIN_COOKIE)
+    resp.del_cookie(_MEMBER_COOKIE)         # ein Login setzt beide → Abmelden entfernt beide
     raise resp
 
 
