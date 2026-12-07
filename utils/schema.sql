@@ -179,6 +179,14 @@ CREATE TABLE IF NOT EXISTS ai_chat_budget (
     PRIMARY KEY (date, user_id)
 );
 
+-- Schalter des Betreibers (z. B. ai_chat_enabled = '0' → KI-Chat in Discord und im Board aus)
+CREATE TABLE IF NOT EXISTS bot_flags (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_by TEXT
+);
+
 -- KI-Chat: einmalige Erhöhung der GLOBALEN Limits für den laufenden Zeitraum
 -- (scope day|month|year, period_key = YYYY-MM-DD | YYYY-MM | YYYY). Verfällt mit dem Zeitraum.
 CREATE TABLE IF NOT EXISTS ai_chat_budget_extra (

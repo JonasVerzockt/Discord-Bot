@@ -90,6 +90,9 @@ async def h_chat_send(req):
         return web.json_response({"answer": translate(lang, "chat_login")}, status=403)
     if not hmac.compare_digest(req.headers.get("X-CSRF", ""), _member_csrf(uid)):
         return web.json_response({"answer": translate(lang, "chat_error")}, status=403)
+    from utils.ai_chat import chat_enabled
+    if not chat_enabled():                      # vom Betreiber abgeschaltet (offenes Fenster)
+        return web.json_response({"answer": l10n.get("ai_chat_disabled", lang), "conv": None})
     if not (_rate("aichat-m:" + uid, BOARD_AI_CHAT_PER_MIN, 60)
             and _rate("aichat-h:" + uid, BOARD_AI_CHAT_PER_HOUR, 3600)):
         return web.json_response({"answer": translate(lang, "chat_rate")}, status=429)

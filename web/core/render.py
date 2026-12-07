@@ -93,6 +93,10 @@ def _render(req, name, title="Board", flash="", **ctx):
     i18n["css_v"] = _css_asset_v()
     i18n["swarm_banner"] = SWB.season_info(lang) if name not in ("schwarmflug", "map") else None
     chat_uid = _chat_uid(req) if name != "map" else None
+    if chat_uid:
+        from utils.ai_chat import chat_enabled
+        if not chat_enabled():                  # vom Betreiber abgeschaltet → kein Chatfenster
+            chat_uid = None
     i18n.update(chat_ok=bool(chat_uid), chat_csrf=_member_csrf(chat_uid) if chat_uid else "",
                 chat_ttl=_chat_ttl())
     i18n.update(ctx)   # template-spezifischer Kontext (items, cols, …) ergänzt/gewinnt

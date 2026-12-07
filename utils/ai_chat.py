@@ -315,6 +315,27 @@ async def list_available_models() -> Optional[set[str]]:
         return None
 
 
+# ── Betreiber-Schalter: KI-Chat an/aus (Discord + Board) ──────────────────────
+
+def chat_enabled() -> bool:
+    """KI-Chat eingeschaltet? Standard an (auch wenn die Tabelle noch fehlt)."""
+    try:
+        with _db() as con:
+            row = con.execute("SELECT value FROM bot_flags WHERE key='ai_chat_enabled'").fetchone()
+        return row is None or row[0] != "0"
+    except sqlite3.OperationalError:
+        return True
+
+
+def set_chat_enabled(on: bool, by: str = "") -> None:
+    with _db() as con:
+        con.execute("INSERT INTO bot_flags (key, value, updated_at, updated_by) VALUES "
+                    "('ai_chat_enabled', ?, datetime('now'), ?) ON CONFLICT(key) DO UPDATE SET "
+                    "value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+                    ("1" if on else "0", str(by) or None))
+    logger.info("🤖 [AI-Chat] vom Betreiber %s", "eingeschaltet" if on else "ausgeschaltet")
+
+
 # ── Budget-Tracking ───────────────────────────────────────────────────────────
 # Limits (alle global außer dem Personen-Tageslimit), geprüft in dieser Reihenfolge:
 #   Jahr  AI_CHAT_YEARLY_BUDGET_USD (+ Erhöhungen „year“), Reset 1. Januar 00:00 UTC
@@ -861,6 +882,11 @@ async def chat(
 
     # 0. Modell bestimmen (Default: konfiguriertes .env-Modell)
     model = model or cfg.AI_CHAT_MODEL
+
+    # Vom Betreiber abgeschaltet (z. B. wenig Guthaben): keine Anfrage, keine Kosten
+    if not chat_enabled():
+        return {"ok": False, "answer": l10n.get("ai_chat_disabled", user_lang), "cost": 0.0,
+                "history": [], "is_error": False, "disabled": True, "model": model}
 
     # 1. Eingabe validieren
     ok, _reason = validate_input(user_message)

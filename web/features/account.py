@@ -33,6 +33,7 @@ from utils.db import execute_db
 from utils.timez import BERLIN
 from urllib.parse import urlencode
 from utils.board_i18n import country_name, pick_lang, T as _BI18N_T, translate
+import config as _cfg
 from config import BOARD_PUBLIC_URL, DISCORD_INVITE_URL, MAP_GUILD_ID
 
 from web.core.render import _render
@@ -128,7 +129,9 @@ async def _konto_page(req, uid, flash: str = "", form: dict | None = None, open_
                 ("avail", "price", "community", "usage", "hidden")]
     form = form or {}
     form.setdefault("regions", [])
+    from utils.ai_chat import chat_enabled
     resp = _render(req, "konto", title=translate(lang, "konto_h"), flash=flash, uid=uid, d=d,
+                   is_owner=_is_owner(uid), ai_chat_on=chat_enabled(),
                    member_name=_member_name(req.app, uid) or "", csrf=_member_csrf(uid),
                    year=year, sts=_KONTO_STATUSES,
                    n_active=sum(1 for n in d["notifications"] if n["status"] == "active"),
@@ -502,6 +505,21 @@ async def _konto_abmelden(req, form, uid, lang, bot, act):
     raise resp
 
 
+def _is_owner(uid) -> bool:
+    """Nur der Betreiber (BOARD_OWNER_ID) sieht und bedient die Betreiber-Schalter."""
+    return bool(_cfg.BOARD_OWNER_ID) and str(uid) == str(_cfg.BOARD_OWNER_ID)
+
+
+async def _konto_ki_chat(req, form, uid, lang, bot, act):
+    """Aktion ki/chat: KI-Chat in Discord und im Board ein-/ausschalten (nur Betreiber)."""
+    if not _is_owner(uid):
+        raise web.HTTPForbidden(text="owner only")
+    from utils.ai_chat import set_chat_enabled
+    on = form.get("on") == "1"
+    set_chat_enabled(on, uid)
+    raise _konto_back(req, "ki_on" if on else "ki_off", "betreiber")
+
+
 async def _konto_loeschen(req, form, uid, lang, bot, act):
     """Aktion loeschen."""
     area = str(form.get("area") or "")
@@ -539,6 +557,7 @@ _KONTO_ACTIONS = {
     "inat/pruefen": _konto_inat,
     "inat/trennen": _konto_inat,
     "abmelden": _konto_abmelden,
+    "ki/chat": _konto_ki_chat,
     "loeschen": _konto_loeschen,
 }
 

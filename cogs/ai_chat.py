@@ -387,6 +387,12 @@ class AiChatCog(commands.Cog):
             message.guild.id if message.guild else None,
         )
 
+        # Vom Betreiber abgeschaltet (Board → Mein Konto): sofort Hinweis, keine Modellauswahl
+        from utils.ai_chat import chat_enabled
+        if not chat_enabled():
+            await message.reply(l10n.get("ai_chat_disabled", lang))
+            return
+
         # Getippte Nachricht vorab auf Laenge prüfen (vor Dateiinhalt-Anhang)
         if len(user_text) > cfg.AI_CHAT_MAX_INPUT_CHARS:
             await message.reply(
@@ -808,7 +814,7 @@ class AiChatCog(commands.Cog):
 def budget_overview_text() -> str:
     """Übersicht aller Limits für den Betreiber (Grundwert, Erhöhung, Verbrauch)."""
     from utils import ai_chat as A
-    lines = ["💰 **KI-Budget**"]
+    lines = ["💰 **KI-Budget**" + ("" if A.chat_enabled() else "  ·  ⛔ KI-Chat ist AUS (Board → Mein Konto)")]
     yl = A.yearly_limit()
     if yl is not None:
         ex = A.budget_extra("year")
