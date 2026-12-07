@@ -7,17 +7,17 @@
 py-cord==2.8.1
 
 # KI-Parser (Claude Haiku)
-anthropic==2.14.0
+anthropic==2.17.0
 
 # Google Sheets
 gspread==6.2.1
-google-auth==2.63.1
+google-auth==2.63.3
 
 # HTTP (Grabber)
 requests==2.34.2
 
 # Fuzzy Matching
-rapidfuzz==3.14.6
+rapidfuzz==3.14.7
 
 # System-Stats (/system Befehl)
 psutil==7.2.2
