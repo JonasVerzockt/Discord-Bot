@@ -198,6 +198,21 @@ _BOT_JOBS = [
 ]
 
 
+def _swarm_jobs() -> list:
+    """Schwarmflug-Loops laufen nur mit SWARM_CHANNEL_ID (Wetter/Prognose abschaltbar)."""
+    import config as _c
+    if not _c.SWARM_CHANNEL_ID:
+        return []
+    jobs = [("Swarm", "alert_loop",   "Schwarmflug · Alarm-PNs",            False, ""),
+            ("Swarm", "geo_loop",     "Schwarmflug · Ortsauflösung",        False, ""),
+            ("Swarm", "resolve_loop", "Schwarmflug · Unklares klären",      False, "")]
+    if _c.SWARM_WEATHER:
+        jobs.append(("Swarm", "weather_loop", "Schwarmflug · Wetter-Nachtrag", False, ""))
+    if _c.SWARM_FORECAST:
+        jobs.append(("Swarm", "forecast_loop", "Schwarmflug · Prognose", False, ""))
+    return jobs
+
+
 def _pipeline_tile(bot) -> dict:
     """Kachel für die stündliche Daten-Pipeline (Shop-Reload → Preis → Arten), die
     im Tasks-Cog als ``reload_shops_task`` läuft. Zeigt nächsten Lauf + je Schritt
@@ -400,7 +415,7 @@ async def _collect_health(bot, lang: str = "de"):
 
     # ── Sektion 2: Hintergrund-Jobs IM Bot-Prozess (discord.ext.tasks) ────────
     jobs = [_pipeline_tile(bot)] + [_job_tile(bot, c, a, lbl, crit, note)
-                                    for (c, a, lbl, crit, note) in _BOT_JOBS]
+                                    for (c, a, lbl, crit, note) in _BOT_JOBS + _swarm_jobs()]
     try:
         from utils.backup import health_tile as _backup_tile
         jobs.append(_backup_tile())

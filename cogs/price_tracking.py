@@ -329,17 +329,21 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
                 reached_before = target is not None and last_min <= target
                 newly_reached  = reached_now and not reached_before
 
+                delivered = True
                 if target is not None and mode == "replace":
                     # 'ersetzt': keine Änderungs-DMs, nur die Zielpreis-DM beim Erreichen
                     if newly_reached:
-                        await self._notify_target(row, curr_min, curr_max, curr_currency, target)
+                        delivered = await self._notify_target(row, curr_min, curr_max, curr_currency, target)
                 else:
                     if changed:
-                        await self._notify_user(row, curr_min, curr_max, curr_currency, last_min, last_max)
-                    if newly_reached:
-                        await self._notify_target(row, curr_min, curr_max, curr_currency, target)
+                        delivered = await self._notify_user(row, curr_min, curr_max, curr_currency,
+                                                            last_min, last_max)
+                    if newly_reached and delivered:
+                        delivered = await self._notify_target(row, curr_min, curr_max, curr_currency, target)
 
-                if changed:
+                # Vergleichsbasis nur weiterschieben, wenn die Meldung angekommen ist
+                # (oder endgültig nicht zustellbar war) – sonst meldet der nächste Lauf erneut.
+                if changed and delivered:
                     await execute_db(
                         self.bot,
                         "UPDATE user_price_tracking SET last_notified_min=?, last_notified_max=?, currency_iso=? "
@@ -501,11 +505,12 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
                     continue
 
                 p = current_products.get(pid, {})
-                await self._notify_species_price_change(
+                if not await self._notify_species_price_change(
                     user_id, p, watched_species,
                     curr_min, curr_max, curr_currency,
                     last_min, last_max,
-                )
+                ):
+                    continue                            # Basis bleibt → nächster Lauf meldet erneut
                 await execute_db(
                     self.bot,
                     "UPDATE user_species_watch_seen "
@@ -587,9 +592,10 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
         # Geänderte + neue Varianten weiterhin sofort melden.
         added_simple = [(t, p, c) for _vid, t, p, c in added]
         if changed or added_simple:
-            await self._notify_species_variant_changes(
+            if not await self._notify_species_variant_changes(
                 user_id, product, species, changed, added_simple
-            )
+            ):
+                return                                  # Basis bleibt → nächster Lauf meldet erneut
 
         if changed or added or removed:
             await self._save_variant_baseline(user_id, species, pid, cvars)
@@ -614,14 +620,13 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
 
     async def _notify_species_variant_changes(self, user_id: str, product: dict,
                                               watched_species: str,
-                                              changed: list, added: list) -> None:
+                                              changed: list, added: list) -> bool:
         """Sofort-DM: geänderte (alt→neu) und neu hinzugekommene Varianten.
-        Entfallene Varianten laufen separat über den täglichen Sammel-Alert."""
-        try:
-            user = await self.bot.fetch_user(int(user_id))
-        except Exception as e:
-            logger.warning("⚠️ User %s nicht abrufbar: %s", user_id, e)
-            return
+        Entfallene Varianten laufen separat über den täglichen Sammel-Alert.
+        Rückgabe: erledigt (siehe _deliver)."""
+        user, done = await self._fetch_user(user_id)
+        if user is None:
+            return done
         lang = await get_user_lang(self.bot, user_id, None)
 
         lines = [l10n.get(
@@ -642,14 +647,11 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
                                   price=format_price(price, price, cur)))
 
         msg = "\n".join(lines)
-        try:
-            await send_embeds_to(user, msg)
+        ok = await self._deliver(user, user_id, msg, "Varianten-Preis-DM")
+        if ok:
             logger.info("📩 Varianten-Preis-DM: user=%s changed=%d added=%d",
                         user_id, len(changed), len(added))
-        except discord.Forbidden:
-            await self._fallback_server_message(user_id, msg)
-        except Exception as e:
-            logger.error("❌ _notify_species_variant_changes DM-Fehler: %s", e)
+        return ok
 
     # ── Täglicher Sammel-Alert für entfallene Varianten ───────────────────────
 
@@ -687,9 +689,11 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
 
             for uid, items in by_user.items():
                 try:
-                    await self._send_removed_digest(uid, items)
+                    if not await self._send_removed_digest(uid, items):
+                        continue                    # bleibt eingereiht, der stündliche Lauf holt es nach
                 except Exception as e:
                     logger.error("❌ removed-digest an %s fehlgeschlagen: %s", uid, e)
+                    continue
                 # Nur die verschickten Zeilen löschen (nicht später Hinzugekommenes).
                 await execute_many(
                     self.bot,
@@ -709,13 +713,12 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
     async def before_flush_removed_variants(self):
         await self.bot.wait_until_ready()
 
-    async def _send_removed_digest(self, user_id: str, items: list) -> None:
-        """Baut die Tages-Übersicht entfallener Varianten und schickt sie als DM."""
-        try:
-            user = await self.bot.fetch_user(int(user_id))
-        except Exception as e:
-            logger.warning("⚠️ User %s nicht abrufbar: %s", user_id, e)
-            return
+    async def _send_removed_digest(self, user_id: str, items: list) -> bool:
+        """Baut die Tages-Übersicht entfallener Varianten und schickt sie als DM.
+        Rückgabe: erledigt (siehe _deliver)."""
+        user, done = await self._fetch_user(user_id)
+        if user is None:
+            return done
         lang = await get_user_lang(self.bot, user_id, None)
 
         # Nach Produkt (Titel+Shop+Art+URL) gruppieren.
@@ -736,12 +739,7 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
                                       variant=r["variant_title"] or "?", price=price))
 
         msg = "\n".join(lines)
-        try:
-            await send_embeds_to(user, msg)
-        except discord.Forbidden:
-            await self._fallback_server_message(user_id, msg)
-        except Exception as e:
-            logger.error("❌ _send_removed_digest DM-Fehler: %s", e)
+        return await self._deliver(user, user_id, msg, "Varianten-Tagesübersicht")
 
     async def _notify_species_price_change(
         self,
@@ -753,14 +751,11 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
         currency: str,
         last_min: float,
         last_max: float,
-    ):
-        """DM: Preisänderung bei Arten-Beobachtung."""
-        try:
-            uid  = int(user_id)
-            user = await self.bot.fetch_user(uid)
-        except Exception as e:
-            logger.warning("⚠️ User %s nicht abrufbar: %s", user_id, e)
-            return
+    ) -> bool:
+        """DM: Preisänderung bei Arten-Beobachtung. Rückgabe: erledigt (siehe _deliver)."""
+        user, done = await self._fetch_user(user_id)
+        if user is None:
+            return done
 
         lang = await get_user_lang(self.bot, user_id, None)
 
@@ -796,12 +791,7 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
                     np = f"{reason['new']:.2f} {rcur}" if reason["new"] is not None else ""
                     msg += "\n" + l10n.get(rkey, lang, variant=reason["variant"], old=op, new=np)
 
-        try:
-            await send_embeds_to(user, msg)
-        except discord.Forbidden:
-            await self._fallback_server_message(user_id, msg)
-        except Exception as e:
-            logger.error("❌ _notify_species_price_change DM-Fehler: %s", e)
+        return await self._deliver(user, user_id, msg, "Arten-Preis-DM")
 
     async def _notify_user(
         self,
@@ -811,19 +801,13 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
         currency: str,
         last_min: float,
         last_max: float,
-    ):
-        """Sendet eine DM an den User über die Preisänderung (Einzelprodukt)."""
+    ) -> bool:
+        """Sendet eine DM an den User über die Preisänderung (Einzelprodukt).
+        Rückgabe: erledigt (siehe _deliver)."""
         user_id_str = row["user_id"]
-        try:
-            user_id = int(user_id_str)
-        except (ValueError, TypeError):
-            return
-
-        try:
-            user = await self.bot.fetch_user(user_id)
-        except Exception as e:
-            logger.warning("⚠️ User %s nicht abrufbar: %s", user_id_str, e)
-            return
+        user, done = await self._fetch_user(user_id_str)
+        if user is None:
+            return done
 
         lang = await get_user_lang(self.bot, user_id_str, None)
 
@@ -855,18 +839,15 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
                     np = f"{reason['new']:.2f} {rcur}" if reason["new"] is not None else ""
                     msg += "\n" + l10n.get(rkey, lang, variant=reason["variant"], old=op, new=np)
 
-        try:
-            await send_embeds_to(user, msg)
+        ok = await self._deliver(user, user_id_str, msg, "Preis-DM")
+        if ok:
             logger.info(
                 "📩 Preis-Benachrichtigung: user=%s product=%s %s→%s",
                 user_id_str, row["product_id"],
                 format_price(last_min, last_max, currency),
                 format_price(curr_min, curr_max, currency),
             )
-        except discord.Forbidden:
-            await self._fallback_server_message(user_id_str, msg)
-        except Exception as e:
-            logger.error("❌ Fehler beim Senden der Preis-DM an %s: %s", user_id_str, e)
+        return ok
 
     async def _notify_target(
         self,
@@ -875,27 +856,15 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
         curr_max: float,
         currency: str,
         target: float,
-    ):
-        """Sendet eine DM, wenn der gesetzte Zielpreis erreicht/unterschritten wurde."""
+    ) -> bool:
+        """Sendet eine DM, wenn der gesetzte Zielpreis erreicht/unterschritten wurde.
+        Rückgabe: erledigt (siehe _deliver)."""
         user_id_str = row["user_id"]
-        try:
-            user_id = int(user_id_str)
-        except (ValueError, TypeError):
-            return
-        try:
-            user = await self.bot.fetch_user(user_id)
-        except Exception as e:
-            logger.warning("⚠️ User %s nicht abrufbar: %s", user_id_str, e)
-            return
+        user, done = await self._fetch_user(user_id_str)
+        if user is None:
+            return done
 
         lang = await get_user_lang(self.bot, user_id_str, None)
-
-        # Erfolg-Event: Zielpreis erreicht ("Schnäppchen!")
-        await log_event(self.bot, user_id_str, "target_hit")
-        try:
-            await check_and_grant(self.bot, user, lang)
-        except Exception:
-            pass
 
         msg = l10n.get(
             "pt_dm_target", lang,
@@ -906,16 +875,41 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
             target=f"{target:.2f} {currency}",
             url=row["product_url"] or "",
         )
+        if not await self._deliver(user, user_id_str, msg, "Zielpreis-DM"):
+            return False
+        logger.info("🎯 Zielpreis-DM: user=%s product=%s ziel=%s", user_id_str, row["product_id"], target)
+        # Erfolg-Event erst nach Zustellung: ein Wiederholungsversuch zählt nicht doppelt
+        await log_event(self.bot, user_id_str, "target_hit")
+        try:
+            await check_and_grant(self.bot, user, lang)
+        except Exception as e:
+            logger.warning("⚠️ Erfolge nach Zielpreis für %s nicht geprüft: %s", user_id_str, e)
+        return True
+
+    async def _fetch_user(self, user_id) -> tuple[object, bool]:
+        """(user, erledigt). User gelöscht/ungültig → (None, True): nicht erneut versuchen.
+        Vorübergehender Fehler → (None, False): Vergleichsbasis bleibt, nächster Lauf versucht es erneut."""
+        try:
+            return await self.bot.fetch_user(int(user_id)), True
+        except (ValueError, TypeError, discord.NotFound) as e:
+            logger.info("ℹ️ Preis-DM: User %s gibt es nicht mehr: %s", user_id, e)
+            return None, True
+        except Exception as e:
+            logger.warning("⚠️ User %s nicht abrufbar, neuer Versuch beim nächsten Lauf: %s", user_id, e)
+            return None, False
+
+    async def _deliver(self, user, user_id: str, msg: str, what: str) -> bool:
+        """Schickt die PN. True = zugestellt oder endgültig unzustellbar (gesperrte DMs →
+        Server-Kanal). False = vorübergehender Fehler → Vergleichsbasis nicht weiterschieben."""
         try:
             await send_embeds_to(user, msg)
-            logger.info(
-                "🎯 Zielpreis-DM: user=%s product=%s ziel=%s",
-                user_id_str, row["product_id"], target,
-            )
+            return True
         except discord.Forbidden:
-            await self._fallback_server_message(user_id_str, msg)
+            await self._fallback_server_message(user_id, msg)
+            return True
         except Exception as e:
-            logger.error("❌ Fehler beim Senden der Zielpreis-DM an %s: %s", user_id_str, e)
+            logger.warning("⚠️ %s an %s fehlgeschlagen, neuer Versuch beim nächsten Lauf: %s", what, user_id, e)
+            return False
 
     async def _fallback_server_message(self, user_id: str, msg: str):
         """Postet Preis-Benachrichtigung im Server-Kanal wenn DM blockiert."""

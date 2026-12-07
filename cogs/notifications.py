@@ -57,6 +57,8 @@ logger = logging.getLogger(__name__)
 
 # Max. Varianten pro Produkt in der Verfügbarkeits-DM (Rest wird gezählt)
 _MAX_VARIANTS_PER_PRODUCT = 8
+_MAX_FAILS = 5                          # Fehler in Folge, bis eine Benachrichtigung 'failed' wird
+_DM_BLOCKED_PING_EVERY_S = 24 * 3600    # Server-Hinweis bei gesperrten DMs höchstens so oft
 
 
 class TrackFromAlertView(discord.ui.View):
@@ -96,6 +98,35 @@ class NotificationsCog(commands.Cog, name="Notifications"):
 
     def __init__(self, bot: discord.Bot):
         self.bot = bot
+        self._feedback_tasks: set = set()       # laufende 👍/🔄-Rückfragen (bis 48 h)
+        self._fail_count: dict = {}             # (user, Art, Regionen) → Fehler in Folge
+        self._dm_blocked_ping: dict = {}        # (user, Art, Regionen) → letzter Hinweis im Server
+
+    def _spawn_feedback(self, *args) -> None:
+        """Rückfrage im Hintergrund: sonst wartet der 5-Minuten-Check bis zu 48 h auf
+        eine Reaktion und prüft so lange niemanden sonst."""
+        async def run():
+            try:
+                await self._ask_for_feedback(*args)
+            except Exception as e:
+                # Ohne Rückfrage bliebe die Benachrichtigung für immer „erledigt“ → weiter aktiv
+                logger.warning("⚠️ Rückfrage nach Verfügbarkeits-PN (%s, %s) fehlgeschlagen, bleibt aktiv: %s",
+                               args[1], args[2], e)
+                try:
+                    await execute_db(self.bot, "UPDATE notifications SET status='active', pending_feedback_until=NULL "
+                                     "WHERE user_id=? AND species=? AND regions=? "
+                                     "AND status IN ('completed','pending_feedback')",
+                                     (args[1], args[2], args[3]), commit=True)
+                except Exception as e2:
+                    logger.error("❌ Benachrichtigung %s/%s nicht reaktiviert: %s", args[1], args[2], e2)
+        t = asyncio.get_running_loop().create_task(run())
+        self._feedback_tasks.add(t)
+        t.add_done_callback(self._feedback_tasks.discard)
+
+    async def _drain_feedback(self) -> None:
+        """Wartet auf alle laufenden Rückfragen (Tests, Herunterfahren)."""
+        while self._feedback_tasks:
+            await asyncio.gather(*list(self._feedback_tasks), return_exceptions=True)
 
     # ── Öffentliche Helfer (werden auch von tasks.py genutzt) ─────────────────
 
@@ -209,11 +240,17 @@ class NotificationsCog(commands.Cog, name="Notifications"):
                         embed=discord.Embed(description=chunk, color=EMBED_COLOR), view=view
                     )
             except discord.Forbidden:
-                await self._handle_dm_failure(user_id, species, regions, lang)
+                # Hinweis im Server höchstens einmal am Tag, nicht bei jedem 5-Minuten-Lauf
+                key = (str(user_id), species, regions)
+                now = asyncio.get_running_loop().time()
+                if now - self._dm_blocked_ping.get(key, -1e12) >= _DM_BLOCKED_PING_EVERY_S:
+                    self._dm_blocked_ping[key] = now
+                    await self._handle_dm_failure(user_id, species, regions, lang)
                 return None
             except discord.HTTPException as e:
                 logger.error("❌ Verfügbarkeits-DM (%s) fehlgeschlagen: %s", species, e)
                 return None
+            self._dm_blocked_ping.pop((str(user_id), species, regions), None)
 
             # Gesehene Produkte aktualisieren (gebuendelt)
             await execute_many(
@@ -240,16 +277,27 @@ class NotificationsCog(commands.Cog, name="Notifications"):
                    WHERE user_id=? AND species=? AND regions=?""",
                 (user_id, species, regions), commit=True,
             )
-            await self._ask_for_feedback(user, user_id, species, regions, species_ids)
+            self._fail_count.pop((str(user_id), species, regions), None)
+            self._spawn_feedback(user, user_id, species, regions, species_ids)
             return True
 
         except Exception as e:
-            logger.error(f"❌ trigger_availability_check error ({user_id}, {species}): {e}", exc_info=True)
-            await execute_db(
-                self.bot,
-                "UPDATE notifications SET status='failed' WHERE user_id=? AND species=? AND regions=?",
-                (user_id, species, regions), commit=True,
-            )
+            # Vorübergehende Fehler (DB gesperrt, Netz) nicht sofort endgültig: erst nach
+            # mehreren Fehlschlägen in Folge auf 'failed' setzen.
+            key = (str(user_id), species, regions)
+            n = self._fail_count[key] = self._fail_count.get(key, 0) + 1
+            logger.error(f"❌ trigger_availability_check error ({user_id}, {species}) [{n}/{_MAX_FAILS}]: {e}",
+                         exc_info=True)
+            if n >= _MAX_FAILS:
+                self._fail_count.pop(key, None)
+                try:
+                    await execute_db(
+                        self.bot,
+                        "UPDATE notifications SET status='failed' WHERE user_id=? AND species=? AND regions=?",
+                        (user_id, species, regions), commit=True,
+                    )
+                except Exception as e2:
+                    logger.error("❌ Benachrichtigung %s/%s nicht als fehlerhaft markiert: %s", user_id, species, e2)
             return None
 
     async def _handle_dm_failure(self, user_id: str, species: str, regions: str, lang: str):

@@ -389,3 +389,60 @@ def test_species_quiet_hours_skip(monkeypatch):
         await execute_db(bot, "DELETE FROM user_species_watch WHERE user_id=?", (UID,), commit=True)
     asyncio.run(go())
     assert called == []
+
+
+# ── Zustellung: Basis nur nach Erfolg weiterschieben ──────────────────────────
+
+def test_transient_dm_error_keeps_baseline(pt, monkeypatch):
+    import cogs.price_tracking as PT
+    _history(products=[(510, 15.0, 15.0)])
+    real = PT.send_embeds_to
+
+    async def boom(user, msg):
+        raise discord.HTTPException(SimpleNamespace(status=503, reason="down"), "Discord weg")
+    monkeypatch.setattr(PT, "send_embeds_to", boom)
+    dms, _, after = pt([{"product_id": 510, "last_min": 20.0, "last_max": 20.0}])
+    assert dms == [] and after[0]["mn"] == 20.0                                 # Basis bleibt
+    monkeypatch.setattr(PT, "send_embeds_to", real)
+    dms, _, after = pt([{"product_id": 510, "last_min": 20.0, "last_max": 20.0}])
+    assert len(dms) == 1 and after[0]["mn"] == 15.0                             # nächster Lauf meldet
+
+
+def test_unknown_user_advances_baseline(pt, monkeypatch):
+    _history(products=[(511, 15.0, 15.0)])
+
+    async def gone(self, uid):
+        raise discord.NotFound(SimpleNamespace(status=404, reason="x"), "weg")
+    monkeypatch.setattr(DMBot, "fetch_user", gone)
+    dms, _, after = pt([{"product_id": 511, "last_min": 20.0, "last_max": 20.0}])
+    assert dms == [] and after[0]["mn"] == 15.0                                 # endgültig → nicht ewig neu
+
+
+def test_removed_digest_kept_on_transient_error(monkeypatch):
+    import cogs.price_tracking as PT
+    from utils.db import execute_db, init_db
+
+    async def go():
+        bot = DMBot(asyncio.get_running_loop())
+        await init_db(bot)
+        await execute_db(bot, "DELETE FROM pending_variant_removed", commit=True)
+        await execute_db(bot, "INSERT INTO pending_variant_removed (user_id, watched_species, product_id, variant_id, "
+                         "variant_title, last_price, currency, product_title, shop_name, antcheck_url) "
+                         "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         (UID, "lasius niger", 1, 2, "Königin", 20.0, "EUR", "LN", "ShopDE", ""), commit=True)
+        cog = PT.PriceTrackingCog.__new__(PT.PriceTrackingCog)
+        cog.bot = bot
+        monkeypatch.setattr(PT, "is_quiet", lambda uid: False)
+
+        async def boom(user, msg):
+            raise discord.HTTPException(SimpleNamespace(status=503, reason="down"), "weg")
+        monkeypatch.setattr(PT, "send_embeds_to", boom)
+        await cog._flush_removed()
+        left = await execute_db(bot, "SELECT COUNT(*) AS n FROM pending_variant_removed", fetch=True)
+        monkeypatch.undo()
+        monkeypatch.setattr(PT, "is_quiet", lambda uid: False)
+        await cog._flush_removed()
+        after = await execute_db(bot, "SELECT COUNT(*) AS n FROM pending_variant_removed", fetch=True)
+        return left[0]["n"], after[0]["n"], bot.user_obj.sent
+    left, after, sent = asyncio.run(go())
+    assert left == 1 and after == 0 and len(sent) == 1

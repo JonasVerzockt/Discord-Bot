@@ -130,6 +130,7 @@ def nt():
                                  (SERVER, CHANNEL), commit=True)
             cog = NotificationsCog(bot)
             results = [await cog.trigger_availability_check(UID, species, regions) for _ in range(rounds)]
+            await cog._drain_feedback()                                      # Rückfrage läuft im Hintergrund
             st = await execute_db(bot, "SELECT status FROM notifications WHERE user_id=?", (UID,), fetch=True)
             sn = await execute_db(bot, "SELECT product_id FROM user_seen_products WHERE user_id=? ORDER BY product_id",
                                   (UID,), fetch=True)
@@ -203,3 +204,61 @@ def test_blocked_dm_posts_hint_in_server_channel(nt):
     assert r.res == [None]
     assert len(r.channel) == 1 and f"<@{UID}>" in r.channel[0] and "Lasius niger" in r.channel[0]
     assert r.seen == []                                                         # nichts als gesehen markiert
+
+
+# ── Zuverlässigkeit ───────────────────────────────────────────────────────────
+
+def test_blocked_dm_ping_once_per_day(nt):
+    r = nt(blocked=True, fallback=True, rounds=3)
+    assert r.res == [None, None, None] and len(r.channel) == 1                   # nicht alle 5 Minuten
+    assert r.status == "active"
+
+
+def test_transient_errors_not_failed_immediately(nt, monkeypatch):
+    import cogs.notifications as N
+
+    async def boom(*a, **k):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr(N, "check_availability_for_species", boom)
+    r = nt(rounds=N._MAX_FAILS - 1)
+    assert r.status == "active"
+    r = nt(rounds=N._MAX_FAILS)
+    assert r.status == "failed"
+
+
+def test_feedback_does_not_block_check(nt, monkeypatch):
+    """Die Rückfrage wartet bis zu 48 h – der Check muss trotzdem sofort zurückkehren."""
+    import cogs.notifications as N
+
+    async def go():
+        from utils.db import init_db, execute_db
+        user = FakeUser(False)
+        bot = NBot(asyncio.get_running_loop(), user, "🔄")
+        waiting = asyncio.Event()
+
+        async def slow_wait(event, timeout=None, check=None):
+            await waiting.wait()
+            return SimpleNamespace(emoji="🔄", message=SimpleNamespace(id=7700)), None
+        bot.wait_for = slow_wait
+        await init_db(bot)
+        await execute_db(bot, "DELETE FROM notifications WHERE user_id=?", (UID,), commit=True)
+        await execute_db(bot, "DELETE FROM user_seen_products WHERE user_id=?", (UID,), commit=True)
+        await execute_db(bot, "INSERT INTO notifications (user_id, species, regions, server_id) VALUES (?,?,?,?)",
+                         (UID, "Lasius niger", "de", SERVER), commit=True)
+        cog = N.NotificationsCog(bot)
+        res = await asyncio.wait_for(cog.trigger_availability_check(UID, "Lasius niger", "de"), 5)
+        pending = len(cog._feedback_tasks)
+        waiting.set()
+        await cog._drain_feedback()
+        st = await execute_db(bot, "SELECT status FROM notifications WHERE user_id=?", (UID,), fetch=True)
+        return res, pending, st[0]["status"]
+    import json, os
+    from pathlib import Path
+    f = Path(os.environ["SHOPS_DATA_FILE"])
+    orig = f.read_text(encoding="utf-8")
+    f.write_text(json.dumps(_shops()), encoding="utf-8")
+    try:
+        res, pending, status = asyncio.run(go())
+    finally:
+        f.write_text(orig, encoding="utf-8")
+    assert res is True and pending == 1 and status == "active"
