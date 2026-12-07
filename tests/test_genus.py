@@ -178,6 +178,18 @@ def test_raw_binomial():
     assert D._raw_binomial("Lasius niger", "acanthomyrmex") is None
 
 
+@pytest.mark.parametrize("title,genus,want", [
+    ("Messor colony 5 workers", "messor", ("Messor", "sp.")),          # keine Schein-Art „colony“
+    ("Camponotus 5 queens", "camponotus", ("Camponotus", "sp.")),
+    ("Lasius starter set", "lasius", ("Lasius", "sp.")),
+    ("Messor Kolonie mit Brut", "messor", ("Messor", "sp.")),
+    ("Lasius niger Kolonie", "lasius", ("Lasius", "niger")),
+    ("Messor structor mit Brut", "messor", ("Messor", "structor")),
+])
+def test_raw_binomial_ignores_trade_words(title, genus, want):
+    assert D._raw_binomial(title, genus) == want
+
+
 def test_art_command_for_unlisted_species(unlisted):
     from cogs.directory import DirectoryCog
 

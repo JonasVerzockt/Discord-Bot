@@ -237,11 +237,26 @@ def _today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+class _Conn(sqlite3.Connection):
+    """Wie sqlite3.Connection, schließt aber am Ende von ``with`` (commit/rollback + close)."""
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+
 def _db() -> sqlite3.Connection:
-    con = sqlite3.connect(str(cfg.DB_FILE))
+    con = sqlite3.connect(str(cfg.DB_FILE), factory=_Conn)
     # Konsistent zu utils/db.py: bis zu 5s warten statt sofort "database is locked".
     con.execute("PRAGMA busy_timeout=5000")
     return con
+
+
+def _missing_table(e: Exception) -> bool:
+    """Nur „Tabelle fehlt“ (alter DB-Stand) ist ein harmloser Rückfall – „database is
+    locked“, Plattenfehler usw. sind echte Fehler und werden geloggt."""
+    return isinstance(e, sqlite3.OperationalError) and "no such table" in str(e)
 
 
 def calculate_cost(usage, model: str | None = None) -> float:
@@ -317,14 +332,22 @@ async def list_available_models() -> Optional[set[str]]:
 
 # ── Betreiber-Schalter: KI-Chat an/aus (Discord + Board) ──────────────────────
 
+_CHAT_ENABLED_LAST = [True]
+
+
 def chat_enabled() -> bool:
-    """KI-Chat eingeschaltet? Standard an (auch wenn die Tabelle noch fehlt)."""
+    """KI-Chat eingeschaltet? Standard an (auch wenn die Tabelle noch fehlt). Bei einem
+    DB-Fehler (z. B. gesperrt) gilt der zuletzt gelesene Wert – ein Aus bleibt also aus."""
     try:
         with _db() as con:
             row = con.execute("SELECT value FROM bot_flags WHERE key='ai_chat_enabled'").fetchone()
-        return row is None or row[0] != "0"
-    except sqlite3.OperationalError:
-        return True
+        _CHAT_ENABLED_LAST[0] = row is None or row[0] != "0"
+    except sqlite3.Error as e:
+        if _missing_table(e):
+            return True
+        logger.error("[AI-Chat] KI-Schalter nicht lesbar (%s) – letzter Stand gilt: %s",
+                     e, "an" if _CHAT_ENABLED_LAST[0] else "aus")
+    return _CHAT_ENABLED_LAST[0]
 
 
 def set_chat_enabled(on: bool, by: str = "") -> None:
@@ -333,6 +356,7 @@ def set_chat_enabled(on: bool, by: str = "") -> None:
                     "('ai_chat_enabled', ?, datetime('now'), ?) ON CONFLICT(key) DO UPDATE SET "
                     "value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
                     ("1" if on else "0", str(by) or None))
+    _CHAT_ENABLED_LAST[0] = bool(on)
     logger.info("🤖 [AI-Chat] vom Betreiber %s", "eingeschaltet" if on else "ausgeschaltet")
 
 
@@ -386,7 +410,9 @@ def budget_extra(scope: str, key: str | None = None) -> float:
             row = con.execute("SELECT COALESCE(SUM(amount_usd), 0) FROM ai_chat_budget_extra "
                               "WHERE scope=? AND period_key=?", (scope, key or _period_key(scope))).fetchone()
         return float(row[0] or 0.0)
-    except sqlite3.OperationalError:          # Tabelle noch nicht angelegt (alter Stand)
+    except sqlite3.Error as e:                # Tabelle fehlt (alter Stand) → 0; sonst loggen
+        if not _missing_table(e):
+            logger.error("[AI-Chat] Limit-Erhöhung %s nicht lesbar: %s – zählt als 0", scope, e)
         return 0.0
 
 
@@ -476,7 +502,9 @@ def credit_remaining(user_id: int) -> float:
             row = con.execute("SELECT COALESCE(SUM(remaining_usd), 0) FROM ai_chat_user_credit "
                               "WHERE user_id=? AND revoked=0 AND remaining_usd > 0", (int(user_id),)).fetchone()
         return float(row[0] or 0.0)
-    except sqlite3.OperationalError:
+    except sqlite3.Error as e:
+        if not _missing_table(e):
+            logger.error("[AI-Chat] Gutschrift für %s nicht lesbar: %s – zählt als 0", user_id, e)
         return 0.0
 
 
@@ -515,8 +543,10 @@ def _consume_credit(con, user_id: int, used_before: float, cost: float) -> None:
     try:
         rows = con.execute("SELECT id, remaining_usd FROM ai_chat_user_credit WHERE user_id=? AND revoked=0 "
                            "AND remaining_usd > 0 ORDER BY id", (int(user_id),)).fetchall()
-    except sqlite3.OperationalError:
-        return
+    except sqlite3.OperationalError as e:
+        if _missing_table(e):
+            return
+        raise
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     for cid, rem in rows:
         if over <= 0:
@@ -536,7 +566,9 @@ def credits_used_up_unnotified() -> list[dict]:
             return [dict(r) for r in con.execute(
                 "SELECT id, user_id, amount_usd FROM ai_chat_user_credit WHERE used_up_at IS NOT NULL "
                 "AND notified=0 AND revoked=0").fetchall()]
-    except sqlite3.OperationalError:
+    except sqlite3.Error as e:
+        if not _missing_table(e):
+            logger.error("[AI-Chat] Verbrauchte Gutschriften nicht lesbar: %s – nächster Lauf", e)
         return []
 
 
@@ -731,18 +763,21 @@ def save_conversation(
         )
 
 
-def load_conversation(bot_message_id: int) -> Optional[list]:
+def load_conversation(bot_message_id: int, user_id: Optional[int] = None) -> Optional[list]:
     """
     Lädt die gespeicherte Konversations-Historie für eine Bot-Message-ID.
     Gibt None zurück wenn keine oder abgelaufene Historie vorhanden.
+    Mit ``user_id`` nur, wenn das Gespräch dieser Person gehört (fremde Antworten
+    starten ein neues Gespräch, statt deren Verlauf mitzunehmen).
     """
     now = datetime.now(timezone.utc).isoformat()
+    sql = "SELECT history_json FROM ai_chat_history WHERE message_id=? AND expires_at > ?"
+    params: tuple = (bot_message_id, now)
+    if user_id is not None:
+        sql += " AND user_id=?"
+        params += (int(user_id),)
     with _db() as con:
-        row = con.execute(
-            """SELECT history_json FROM ai_chat_history
-               WHERE message_id=? AND expires_at > ?""",
-            (bot_message_id, now),
-        ).fetchone()
+        row = con.execute(sql, params).fetchone()
     return json.loads(row[0]) if row else None
 
 
@@ -844,6 +879,31 @@ def chunk_discord(text: str, max_len: int = 1990) -> list[str]:
 
 # ── Hauptfunktion: API-Call ───────────────────────────────────────────────────
 
+def _failed(user_id: int, spent: float, answer: str) -> dict:
+    """Fehlerantwort; bereits bezahlte Teile (Vorab-Klassifikation, frühere Werkzeug-Runden)
+    werden trotzdem verbucht, sonst zählen die Limits zu wenig."""
+    if spent > 0:
+        try:
+            add_cost(user_id, spent)
+        except Exception as e:
+            logger.error("[AI-Chat] Kosten $%.6f für user=%s NICHT verbucht: %s", spent, user_id, e)
+    return {"ok": False, "answer": answer, "cost": spent, "history": [], "is_error": True}
+
+
+def _without_images(messages: list) -> list:
+    """Bilder nicht im gespeicherten Verlauf behalten: sonst würden sie bei jeder Folgefrage
+    erneut mitgeschickt und bezahlt (und landen im Datenexport). Platzhalter „[Bild]“."""
+    out = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            c = [{"type": "text", "text": "[Bild]"} if isinstance(b, dict) and b.get("type") == "image" else b
+                 for b in c]
+            m = {**m, "content": c}
+        out.append(m)
+    return out
+
+
 async def chat(
     user_id: int,
     user_message: str,
@@ -899,7 +959,7 @@ async def chat(
     # 2. Konversations-Historie laden
     history: list = []
     if prev_bot_message_id:
-        loaded = load_conversation(prev_bot_message_id)
+        loaded = load_conversation(prev_bot_message_id, user_id)
         if loaded:
             history = trim_history(loaded)
             logger.debug(
@@ -1056,25 +1116,14 @@ async def chat(
 
     except anthropic.RateLimitError:
         logger.warning("[AI-Chat] Rate-Limit erreicht")
-        return {
-            "ok": False,
-            "answer": l10n.get("ai_err_ratelimit", user_lang),
-            "cost": 0.0, "history": [], "is_error": True,
-        }
+        return _failed(user_id, precheck_cost + tool_cost, l10n.get("ai_err_ratelimit", user_lang))
     except anthropic.APIStatusError as e:
         logger.error(f"[AI-Chat] API-Statusfehler {e.status_code}: {e.message}")
-        return {
-            "ok": False,
-            "answer": l10n.get("ai_err_api", user_lang, status=e.status_code),
-            "cost": 0.0, "history": [], "is_error": True,
-        }
+        return _failed(user_id, precheck_cost + tool_cost,
+                       l10n.get("ai_err_api", user_lang, status=e.status_code))
     except Exception as e:
         logger.error(f"[AI-Chat] Unbekannter Fehler: {e}", exc_info=True)
-        return {
-            "ok": False,
-            "answer": l10n.get("ai_err_unknown", user_lang),
-            "cost": 0.0, "history": [], "is_error": True,
-        }
+        return _failed(user_id, precheck_cost + tool_cost, l10n.get("ai_err_unknown", user_lang))
 
     # 7. Antwort extrahieren
     answer = "".join(
@@ -1083,7 +1132,10 @@ async def chat(
 
     # 8. Tatsächliche Kosten tracken (gewaehltes Modell + Haiku-Precheck falls vorhanden)
     actual_cost = calculate_cost(response.usage, model) + precheck_cost + tool_cost
-    add_cost(user_id, actual_cost)
+    try:
+        add_cost(user_id, actual_cost)
+    except Exception as e:                      # Antwort trotzdem ausliefern, Fehler sichtbar loggen
+        logger.error("[AI-Chat] Kosten $%.6f für user=%s NICHT verbucht: %s", actual_cost, user_id, e)
 
     logger.info(
         f"[AI-Chat] user={user_id} "
@@ -1098,7 +1150,7 @@ async def chat(
 
     # 9. Aktualisierte History (wird vom Cog nach bot.reply() gespeichert)
     new_history = trim_history(
-        messages + [{"role": "assistant", "content": answer}]
+        _without_images(messages) + [{"role": "assistant", "content": answer}]
     )
 
     return {

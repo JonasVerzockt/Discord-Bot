@@ -194,6 +194,7 @@ _BOT_JOBS = [
     ("OfferAlerts",   "scan_offers",              "Angebote-Schlagwort-Scanner",       False, ""),
     ("AiChatCog",     "cleanup_loop",             "KI-Chat · Verläufe aufräumen",      False, ""),
     ("AiChatCog",     "shop_data_loop",           "KI-Chat · Shop-Daten-Refresh",      False, ""),
+    ("AiChatCog",     "credit_notice_loop",       "KI-Chat · Gutschrift-PNs",          False, ""),
 ]
 
 

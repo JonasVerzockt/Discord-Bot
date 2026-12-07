@@ -154,7 +154,10 @@ async def _art(name: str):
 
 
 async def run_tool(name: str, args: dict) -> str:
-    await ensure_rates()
+    try:
+        await ensure_rates()
+    except Exception as e:                      # Kurse fehlen → Preise ohne Umrechnung, Antwort läuft weiter
+        logger.warning("[AI-Tools] Wechselkurse nicht verfügbar: %s", e)
     if name in _ALIASES:
         name, view = _ALIASES[name]
         args = {**args, "ansicht": view}
