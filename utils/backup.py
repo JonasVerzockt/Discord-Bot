@@ -81,24 +81,33 @@ def _free_bytes(path: Path) -> int:
     return shutil.disk_usage(probe).free
 
 
-def prune(today: date, backup_dir: Path = BACKUP_DIR, keep_days: int = KEEP_DAYS) -> list[str]:
-    """Löscht Tagesordner, die älter als keep_days sind (heute zählt mit), und
-    liegengebliebene Zwischenordner. Rückgabe: gelöschte Ordnernamen."""
-    removed = []
+def _expired(today: date, backup_dir: Path, keep_days: int) -> list[Path]:
+    """Tagesordner älter als keep_days (heute zählt mit) und liegengebliebene Zwischenordner."""
     if not backup_dir.is_dir():
-        return removed
+        return []
     oldest_kept = today - timedelta(days=keep_days - 1)
+    out = []
     for d in backup_dir.iterdir():
         if not d.is_dir():
             continue
         if d.name.endswith(".tmp"):
-            shutil.rmtree(d, ignore_errors=True); removed.append(d.name); continue
+            out.append(d); continue
         try:
             day = date.fromisoformat(d.name)
         except ValueError:
             continue                                  # fremde Ordner nie anfassen
         if day < oldest_kept:
-            shutil.rmtree(d, ignore_errors=True); removed.append(d.name)
+            out.append(d)
+    return out
+
+
+def prune(today: date, backup_dir: Path = BACKUP_DIR, keep_days: int = KEEP_DAYS) -> list[str]:
+    """Löscht abgelaufene Tagesordner und Zwischenordner. Rückgabe: gelöschte Ordnernamen.
+    run_backup ruft das erst NACH einem erfolgreichen Backup auf – schlägt das Backup
+    tagelang fehl, bleiben die alten (guten) Backups erhalten."""
+    removed = []
+    for d in _expired(today, backup_dir, keep_days):
+        shutil.rmtree(d, ignore_errors=True); removed.append(d.name)
     return sorted(removed)
 
 
@@ -124,14 +133,27 @@ def read_last(backup_dir: Path = BACKUP_DIR) -> dict | None:
 
 def run_backup(today: date | None = None, backup_dir: Path = BACKUP_DIR,
                min_free: int = MIN_FREE_BYTES, keep_days: int = KEEP_DAYS) -> dict:
-    """Ein Backup-Lauf (blockierend – im Bot per run_in_executor aufrufen).
+    """Ein Backup-Lauf (blockierend – im Bot per run_in_executor aufrufen). Wirft nicht.
     status: ok | skipped (zu wenig Platz) | failed | disabled | empty."""
-    today = today or datetime.now().date()
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        return _run_backup(today, backup_dir, min_free, keep_days, at)
+    except Exception as e:                         # z. B. Datenträger weg: Status trotzdem festhalten
+        res = {"status": "failed", "at": at, "reason": str(e)[:300], "removed": []}
+        logger.error("💾 Backup fehlgeschlagen: %s", e, exc_info=True)
+        _write_last(backup_dir, res)
+        return res
+
+
+def _run_backup(today, backup_dir: Path, min_free: int, keep_days: int, at: str) -> dict:
+    today = today or datetime.now().date()
     t0 = time.monotonic()
     if not BACKUP_ENABLED:
         return {"status": "disabled", "at": at}
-    removed = prune(today, backup_dir, keep_days)
+    for d in backup_dir.glob("*.tmp") if backup_dir.is_dir() else ():
+        if d.is_dir():
+            shutil.rmtree(d, ignore_errors=True)     # Reste eines abgebrochenen Laufs
+    removed: list[str] = []
     src = targets()
     if not src:
         res = {"status": "empty", "at": at, "reason": "keine Datenbank gefunden", "removed": removed}
@@ -140,7 +162,9 @@ def run_backup(today: date | None = None, backup_dir: Path = BACKUP_DIR,
     final = backup_dir / today.isoformat()
     need = sum(_db_size(p) for _, p in src)
     replacing = _dir_size(final) if final.is_dir() else 0      # heutiges Backup wird ersetzt
-    free = _free_bytes(backup_dir)
+    # Abgelaufene Ordner werden nach Erfolg gelöscht – ihr Platz zählt schon für die Prüfung
+    freeable = sum(_dir_size(d) for d in _expired(today, backup_dir, keep_days))
+    free = _free_bytes(backup_dir) + freeable
     if free + replacing - need < min_free:
         res = {"status": "skipped", "at": at, "removed": removed,
                "reason": f"zu wenig Speicher: frei {free / 1024**3:.2f} GB, Backup ~{need / 1024**2:.0f} MB, "
@@ -164,11 +188,12 @@ def run_backup(today: date | None = None, backup_dir: Path = BACKUP_DIR,
             if check != "ok":
                 raise RuntimeError(f"{name}: Prüfung fehlgeschlagen ({check})")
             files[name] = (tmp / name).stat().st_size
-        if _free_bytes(backup_dir) + replacing < min_free:
+        if _free_bytes(backup_dir) + replacing + freeable < min_free:
             raise RuntimeError("nach dem Schreiben wären weniger als die Mindestreserve frei")
         if final.is_dir():
             shutil.rmtree(final)
         tmp.rename(final)
+        removed = prune(today, backup_dir, keep_days)
     except Exception as e:
         shutil.rmtree(tmp, ignore_errors=True)
         res = {"status": "failed", "at": at, "reason": str(e)[:300], "removed": removed}
