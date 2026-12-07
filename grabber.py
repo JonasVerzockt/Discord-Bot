@@ -424,17 +424,17 @@ def _variant_span(variants: list, fb_min: float, fb_max: float):
     return fb_min, fb_max
 
 
-def fetch_variants_by_product() -> dict:
+def fetch_variants_by_product() -> dict | None:
     """
     Holt alle Produkt-Varianten global (/ecommerce/variants?limit=-1) und
-    gruppiert sie nach product_id. Faellt der Endpoint aus, wird eine leere Map
-    zurueckgegeben (Produkte werden trotzdem geschrieben – abwaertskompatibel).
+    gruppiert sie nach product_id. Faellt der Endpoint aus: None (main() nimmt
+    dann die Varianten des letzten Laufs, damit nicht alle Varianten „entfallen“).
     """
     try:
         raw = _fetch_json(VARIANTS_URL)
     except Exception as e:
-        logger.warning(f"⚠️ Varianten-Abruf fehlgeschlagen (nicht kritisch): {e}")
-        return {}
+        logger.warning(f"⚠️ Varianten-Abruf fehlgeschlagen: {e}")
+        return None
     if not isinstance(raw, list):
         raw = raw.get("data", raw.get("variants", []))
     by_pid: dict = {}
@@ -762,6 +762,53 @@ def _track_prices(shop_map: dict) -> tuple[int, int, int, int, int]:
 
 # ── Hauptprogramm ─────────────────────────────────────────────────────────────
 
+def _run_price_tracking(shop_map: dict) -> None:
+    """Preis-/Bestands-History fortschreiben (Fehler sind nicht kritisch)."""
+    try:
+        new_entries, checked, v_new, v_checked, s_new = _track_prices(shop_map)
+        logger.info(
+            f"💶 Preis-Tracking: {checked} Produkte ({new_entries} neu), "
+            f"{v_checked} Varianten ({v_new} neu), Bestand ({s_new} Änderungen) -> {PRICE_HISTORY_DB}"
+        )
+        # Heartbeat: mtime nach JEDEM erfolgreichen Preis-Lauf aktualisieren.
+        # Ohne dies bewegt sich die mtime nur bei tatsächlichen Preisänderungen
+        # (SQLite schreibt sonst nichts) – dann wirkt price_history.db fälschlich
+        # „veraltet", obwohl der Grabber erfolgreich lief. Mit touch() ist die
+        # Datei-Aktualität ein verlässliches „letzter erfolgreicher Lauf"-Signal
+        # (und ein echter Ausfall des Preis-Schritts bleibt so erkennbar).
+        try:
+            PRICE_HISTORY_DB.touch()
+        except OSError as e:
+            logger.warning(f"⚠️ price_history.db touch fehlgeschlagen: {e}")
+    except Exception as e:
+        logger.warning(f"⚠️ Preis-Tracking fehlgeschlagen (nicht kritisch): {e}")
+
+
+# Mehr als dieser Anteil Shops ohne Produkte → Lauf abbrechen, alte Datei bleibt
+MAX_FAILED_SHOP_SHARE = 0.5
+
+
+def _previous_output() -> dict:
+    """Ausgabe des letzten erfolgreichen Laufs (leer, wenn keine/kaputt)."""
+    try:
+        data = json.loads(OUTPUT_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _previous_variants(prev: dict) -> dict:
+    """Varianten des letzten Laufs je Produkt-ID (Ersatz bei Varianten-Ausfall)."""
+    out: dict = {}
+    for sid, shop in prev.items():
+        if sid == "_meta" or not isinstance(shop, dict):
+            continue
+        for p in shop.get("products", []):
+            if p.get("id") is not None and p.get("variants"):
+                out[p["id"]] = p["variants"]
+    return out
+
+
 def main():
     if not API_KEY:
         logger.error("❌ ANTCHECK_API_KEY ist nicht gesetzt – abbruch.")
@@ -781,12 +828,19 @@ def main():
 
         # 1b. Varianten global laden (nach product_id gruppiert)
         logger.info("🔖 Lade Produkt-Varianten...")
+        prev = _previous_output()
         variants_by_pid = fetch_variants_by_product()
+        variants_failed = variants_by_pid is None
+        if variants_failed:
+            variants_by_pid = _previous_variants(prev)
+            logger.warning(f"⚠️ Varianten des letzten Laufs übernommen ({len(variants_by_pid)} Produkte), "
+                           f"Preis-Tracking wird in diesem Lauf ausgelassen")
         total_variants  = sum(len(v) for v in variants_by_pid.values())
         logger.info(f"✅ {total_variants} Varianten für {len(variants_by_pid)} Produkte")
 
         # 2. Produkte pro Shop laden
         total_products = 0
+        failed_shops: list[str] = []
         for i, (shop_id, shop) in enumerate(shop_map.items(), 1):
             try:
                 url = PRODUCTS_URL.format(shop_id=shop_id)
@@ -798,7 +852,19 @@ def main():
                 total_products += count
                 logger.info(f"  📦 [{i}/{len(shop_map)}] Shop {shop['name']}: {count} Produkte")
             except Exception as e:
-                logger.warning(f"  ⚠️ Shop {shop_id} Produkte fehlgeschlagen: {e}")
+                failed_shops.append(shop_id)
+                # Letzten Stand behalten: sonst wäre der Shop bis zum nächsten Lauf leer
+                # (Angebote „weg“, Verfügbarkeit/Preise falsch).
+                old = prev.get(shop_id) if isinstance(prev.get(shop_id), dict) else None
+                if old and old.get("products"):
+                    shop["products"] = old["products"]
+                    total_products += len(old["products"])
+                logger.warning(f"  ⚠️ Shop {shop_id} Produkte fehlgeschlagen"
+                               f"{' (letzter Stand behalten)' if old and old.get('products') else ''}: {e}")
+
+        if shop_map and len(failed_shops) > len(shop_map) * MAX_FAILED_SHOP_SHARE:
+            raise RuntimeError(f"{len(failed_shops)} von {len(shop_map)} Shops nicht abrufbar – "
+                               f"Datei bleibt auf dem letzten Stand")
 
         # 3. Ausgabe schreiben
         output = {
@@ -807,6 +873,8 @@ def main():
                 "shop_count":    len(shop_map),
                 "product_count": total_products,
                 "variant_count": total_variants,
+                "failed_shops":  failed_shops,
+                "variants_failed": variants_failed,
             },
             **shop_map,
         }
@@ -815,25 +883,11 @@ def main():
         tmp.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(OUTPUT_FILE)
 
-        # 4. Preis-History tracken
-        try:
-            new_entries, checked, v_new, v_checked, s_new = _track_prices(shop_map)
-            logger.info(
-                f"💶 Preis-Tracking: {checked} Produkte ({new_entries} neu), "
-                f"{v_checked} Varianten ({v_new} neu), Bestand ({s_new} Änderungen) -> {PRICE_HISTORY_DB}"
-            )
-            # Heartbeat: mtime nach JEDEM erfolgreichen Preis-Lauf aktualisieren.
-            # Ohne dies bewegt sich die mtime nur bei tatsächlichen Preisänderungen
-            # (SQLite schreibt sonst nichts) – dann wirkt price_history.db fälschlich
-            # „veraltet", obwohl der Grabber erfolgreich lief. Mit touch() ist die
-            # Datei-Aktualität ein verlässliches „letzter erfolgreicher Lauf"-Signal
-            # (und ein echter Ausfall des Preis-Schritts bleibt so erkennbar).
-            try:
-                PRICE_HISTORY_DB.touch()
-            except OSError as e:
-                logger.warning(f"⚠️ price_history.db touch fehlgeschlagen: {e}")
-        except Exception as e:
-            logger.warning(f"⚠️ Preis-Tracking fehlgeschlagen (nicht kritisch): {e}")
+        # 4. Preis-History tracken (nicht mit übernommenen Varianten: die Preise wären alt)
+        if variants_failed:
+            logger.warning("⚠️ Preis-Tracking ausgelassen (Varianten nicht aktuell)")
+        else:
+            _run_price_tracking(shop_map)
 
         elapsed = time.monotonic() - start
         logger.info(

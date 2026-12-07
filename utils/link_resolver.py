@@ -34,9 +34,11 @@ Design:
 - Robuste Fehlerbehandlung: schlägt die Auflösung fehl, wird die (nur um
   Tracking bereinigte) Ausgangs-URL unverändert zurückgegeben.
 """
+import ipaddress
 import re
 import logging
-from urllib.parse import urlparse, urlunparse, parse_qs, parse_qsl, urlencode
+import socket
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qs, parse_qsl, urlencode
 
 import requests
 
@@ -91,6 +93,39 @@ def _unwrap_google(url: str) -> str:
     return url
 
 
+_MAX_HOPS = 5
+_CACHE_MAX = 2000
+
+
+def _public_target(url: str) -> bool:
+    """Nur http(s) zu öffentlichen Adressen: ein Kurzlink darf nicht auf den Server selbst
+    oder ins interne Netz (127.0.0.1, 10.x, 169.254.x …) umleiten (SSRF-Schutz)."""
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(p.hostname, p.port or (443 if p.scheme == "https" else 80),
+                                   proto=socket.IPPROTO_TCP)
+    except (OSError, ValueError):
+        return False
+    return bool(infos) and all(ipaddress.ip_address(i[4][0].split("%")[0]).is_global for i in infos)
+
+
+def _follow(u: str, timeout: float) -> str:
+    """Weiterleitungen Schritt für Schritt folgen und jedes Ziel vorher prüfen."""
+    for _ in range(_MAX_HOPS):
+        if not _public_target(u):
+            raise ValueError(f"Ziel nicht erlaubt: {u}")
+        resp = requests.get(u, allow_redirects=False, timeout=timeout,
+                            headers={"User-Agent": _UA}, stream=True)
+        loc = resp.headers.get("Location") if resp.is_redirect else None
+        resp.close()
+        if not loc:
+            return u
+        u = urljoin(u, loc)
+    return u
+
+
 def is_shortlink(url: str) -> bool:
     """True, wenn der Host ein bekannter Kurzlink-/Weiterleitungsdienst ist."""
     return _host(url or "") in _SHORTENERS
@@ -122,13 +157,10 @@ def resolve_shop_url(url: str | None, timeout: float = 6.0) -> str | None:
     if u in _cache:
         return _cache[u]
     final = u
+    if len(_cache) >= _CACHE_MAX:
+        _cache.clear()
     try:
-        resp = requests.get(
-            u, allow_redirects=True, timeout=timeout,
-            headers={"User-Agent": _UA}, stream=True,
-        )
-        final = resp.url or u
-        resp.close()
+        final = _follow(u, timeout)
     except Exception as e:
         logger.info("🔗 Kurzlink nicht auflösbar (%s): %s", u, e)
         _cache[u] = u

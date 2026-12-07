@@ -108,7 +108,7 @@ def test_translate_fallbacks():
     assert translate("de", key) == T[key]["de"]
     assert translate("xx", key) == T[key]["de"]              # unbekannte Sprache -> Deutsch
     assert translate("de", "gibt_es_nicht") == "gibt_es_nicht"
-    assert flash_text("de", "unbekannter Volltext") == "unbekannter Volltext"
+    assert flash_text("de", "unbekannter Volltext") == ""                    # kein fremder Text als Meldung
     assert flash_text("de", "") == ""
 
 
@@ -142,6 +142,7 @@ def test_hmac_and_captcha():
     assert not _captcha_ok({"captcha": str(ans + 1), "captcha_sig": sig})
     assert not _captcha_ok({"captcha": "abc", "captcha_sig": sig})
     assert not _captcha_ok({"captcha": str(ans), "captcha_sig": ""})
+    assert not _captcha_ok({"captcha": str(ans), "captcha_sig": sig})         # einmal gelöst = verbraucht
 
 
 def test_utc_naive_matches_old_utcnow():

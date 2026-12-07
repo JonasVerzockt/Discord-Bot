@@ -196,6 +196,7 @@ _EXPORT: list[tuple[str, str, bool]] = [
     ("ai_budget_last30", "SELECT date, cost_usd FROM ai_chat_budget WHERE user_id=? ORDER BY date DESC LIMIT 30", True),
     ("ai_spend_ledger", "SELECT * FROM ai_chat_user_spend WHERE user_id=? ORDER BY period_type, period_key DESC", True),
     ("ai_model_preference", "SELECT * FROM ai_chat_user_model WHERE user_id=?", True),
+    ("ai_credits", "SELECT amount_usd, remaining_usd, note, created_at, used_up_at FROM ai_chat_user_credit WHERE user_id=? ORDER BY id", True),
     ("ai_chat_history", "SELECT message_id, channel_id, created_at, expires_at, history_json FROM ai_chat_history WHERE user_id=?", True),
     ("species_watch", "SELECT * FROM user_species_watch WHERE user_id=?", False),
     ("species_watch_seen", "SELECT * FROM user_species_watch_seen WHERE user_id=?", False),
@@ -299,6 +300,7 @@ AREAS: dict[str, list[tuple[str, bool]]] = {
         ("DELETE FROM ai_chat_history WHERE user_id=?", True),
         ("DELETE FROM ai_chat_user_model WHERE user_id=?", True),
         ("DELETE FROM ai_chat_user_spend WHERE user_id=?", True),
+        ("DELETE FROM ai_chat_user_credit WHERE user_id=?", True),
         ("DELETE FROM ai_chat_budget WHERE user_id=? AND date < date('now')", True),
     ],
     "reviews": [

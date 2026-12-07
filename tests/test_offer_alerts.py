@@ -445,3 +445,82 @@ def test_long_alert_is_split(oa):
     assert ok and len(dms) >= 3
     assert dms[0].embed.title == "Titel" and dms[-1].reactions == ["✅", "🔄"] and dms[0].reactions == []
     assert [m["message_id"] for m in maps] == [str(dms[-1].id)]                   # nur letzte PN zählt
+
+
+# ── Zustellung: „gesehen“ nur nach Erfolg, Nachlieferung, Schleife robust ─────
+
+def test_transient_dm_error_retries_later(oa, monkeypatch):
+    async def c(cog, bot):
+        from utils.db import execute_db
+        await _start(cog, oa.ch)
+        await _kw(bot, "Lasius niger")
+        oa.ch.add(FakeMsg("Biete Lasius niger 20€"))
+        orig = FakeUser.send
+
+        async def down(self, content=None, embed=None):
+            raise discord.HTTPException(SimpleNamespace(status=503, reason="x"), "weg")
+        monkeypatch.setattr(FakeUser, "send", down)
+        await cog.scan_offers()
+        seen1 = await execute_db(bot, "SELECT COUNT(*) AS n FROM offer_alert_seen", fetch=True)
+        q1 = await execute_db(bot, "SELECT COUNT(*) AS n FROM quiet_offer_queue", fetch=True)
+        monkeypatch.setattr(FakeUser, "send", orig)
+        await cog.scan_offers()                                                  # Nachlieferung
+        seen2 = await execute_db(bot, "SELECT COUNT(*) AS n FROM offer_alert_seen", fetch=True)
+        q2 = await execute_db(bot, "SELECT COUNT(*) AS n FROM quiet_offer_queue", fetch=True)
+        return seen1[0]["n"], q1[0]["n"], seen2[0]["n"], q2[0]["n"]
+    s1, q1, s2, q2 = oa.run(c)
+    assert (s1, q1) == (0, 1) and (s2, q2) == (1, 0)
+    assert len(_user(oa).dms) == 1 and "20€" in _user(oa).dms[0].embed.description
+
+
+def test_blocked_dms_marked_seen_no_retry(oa, monkeypatch):
+    async def c(cog, bot):
+        from utils.db import execute_db
+        await _start(cog, oa.ch)
+        await _kw(bot, "Lasius niger")
+        oa.ch.add(FakeMsg("Biete Lasius niger 20€"))
+
+        async def blocked(self, content=None, embed=None):
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="x"), "zu")
+        monkeypatch.setattr(FakeUser, "send", blocked)
+        await cog.scan_offers()
+        s = await execute_db(bot, "SELECT COUNT(*) AS n FROM offer_alert_seen", fetch=True)
+        q = await execute_db(bot, "SELECT COUNT(*) AS n FROM quiet_offer_queue", fetch=True)
+        return s[0]["n"], q[0]["n"]
+    assert oa.run(c) == (1, 0)
+
+
+def test_scan_loop_survives_and_keeps_cursor(oa, monkeypatch):
+    async def c(cog, bot):
+        await _start(cog, oa.ch)
+        await _kw(bot, "Lasius niger")
+        before = await cog._get_cursor()
+        oa.ch.add(FakeMsg("Biete Lasius niger 20€"))
+
+        async def broken(m, by_kw, distinct):
+            raise RuntimeError("DB gesperrt")
+        monkeypatch.setattr(cog, "_process_hits", broken)
+        await cog.scan_offers()                                                  # darf nicht werfen
+        mid = await cog._get_cursor()
+
+        async def explode():
+            raise RuntimeError("alles kaputt")
+        monkeypatch.setattr(cog, "_scan_once", explode)
+        await cog.scan_offers.coro(cog)                                          # Schleifenkörper fängt ab
+        return before, mid
+    before, mid = oa.run(c)
+    assert mid == before                                                         # Angebot nicht übersprungen
+
+
+def test_old_retry_entries_dropped(oa):
+    async def c(cog, bot):
+        from utils.db import execute_db
+        await _kw(bot, "Lasius niger")
+        m = FakeMsg("Biete Lasius niger 20€", age_min=60 * 24 * 5)
+        oa.ch.add(m)
+        await execute_db(bot, "INSERT INTO quiet_offer_queue (user_id, message_id, keyword, keyword_raw) "
+                         "VALUES (?,?,?,?)", (UID, str(m.id), "lasius niger", "Lasius niger"), commit=True)
+        await cog._release_quiet(oa.ch)
+        return await execute_db(bot, "SELECT COUNT(*) AS n FROM quiet_offer_queue", fetch=True)
+    rows = oa.run(c)
+    assert rows[0]["n"] == 0 and _user(oa).dms == []

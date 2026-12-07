@@ -49,8 +49,31 @@ from web.features.swarm import h_swarm, h_swarm_admin, h_swarm_fix, h_swarm_name
 from utils.web_keys import BOT_KEY
 
 
+# Sicherheits-Header für jede Antwort (auch Fehlerseiten). Bewusst ohne script-src-CSP:
+# die Templates nutzen Inline-Skripte; frame-ancestors verhindert Clickjacking.
+SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+}
+
+
+@web.middleware
+async def security_headers(request, handler):
+    try:
+        resp = await handler(request)
+    except web.HTTPException as exc:        # Redirects/404 usw. bekommen die Header ebenfalls
+        for k, v in SECURITY_HEADERS.items():
+            exc.headers.setdefault(k, v)
+        raise
+    for k, v in SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    return resp
+
+
 def build_app(bot) -> web.Application:
-    app = web.Application(client_max_size=1024*1024)
+    app = web.Application(client_max_size=1024*1024, middlewares=[security_headers])
     app[BOT_KEY] = bot
     app.add_routes([
         web.get("/", h_board), web.get("/favicon.ico", h_favicon),

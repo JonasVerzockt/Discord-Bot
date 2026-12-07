@@ -66,6 +66,7 @@ logger = logging.getLogger(__name__)
 
 MAX_KEYWORDS = 25
 _DONE, _KEEP = "✅", "🔄"
+_RETRY_DAYS = 3                 # Nachlieferung (Ruhezeit/PN-Fehler) höchstens so alt
 # Admin-Pause: ⏸️ (:pause_button:) auf ein Angebot hält es aus den Alerts zurück,
 # solange die Reaktion eines Team-/Mod-Mitglieds gesetzt ist.
 _PAUSE = {"⏸️", "⏸"}
@@ -504,7 +505,8 @@ class OfferAlertsCog(commands.Cog, name="OfferAlerts"):
         """Schickt eine Alert-PN mit Hinweis + ✅/🔄. Der Text wird an Zeilengrenzen in
         mehrere Embeds (≤ 4000 Zeichen) aufgeteilt, wenn er zu lang ist; Hinweis,
         Reaktionen und die Reaktions-Zuordnung sitzen auf der LETZTEN Nachricht.
-        True, wenn (mind. eine) PN zugestellt wurde."""
+        True = (mind. eine) PN zugestellt, False = DMs gesperrt (endgültig),
+        None = vorübergehender Fehler, nichts angekommen (später erneut versuchen)."""
         LIMIT = 3900
         chunks, cur = [], (intro or "")
         for ln in lines:
@@ -525,8 +527,13 @@ class OfferAlertsCog(commands.Cog, name="OfferAlerts"):
                     embed.add_field(name="​", value=_HINT, inline=False)
                     embed.set_footer(text="✅ = erledigt (Schlagwort entfernen)   ·   🔄 = weiter suchen")
                 dm_last = await user.send(embed=embed)
-        except (discord.Forbidden, discord.HTTPException):
-            return False
+        except discord.Forbidden:
+            if dm_last is None:
+                return False
+        except Exception as e:
+            logger.warning("offer_alerts: PN an %s fehlgeschlagen: %s", uid, e)
+            if dm_last is None:
+                return None
         if dm_last is None:
             return False
         for e in (_DONE, _KEEP):
@@ -566,25 +573,35 @@ class OfferAlertsCog(commands.Cog, name="OfferAlerts"):
             return -1
         if not matches:
             return 0
-        await execute_many(self.bot, "INSERT OR IGNORE INTO offer_alert_seen (user_id, message_id, keyword) VALUES (?,?,?)",
-                           [(uid, str(m.id), kw) for m, _ in matches])
         # ALLE Treffer zeigen – die Länge regelt das Auto-Splitting in mehrere PNs.
         lines = []
         for m, snip in matches:
             when = berlin_from_dt(m.created_at, "%d.%m.%Y")
             s = (snip or m.content or "").strip().replace("\n", " ")[:120]
             lines.append(f"• [{when}] {s} — {m.jump_url}")
-        await self._send_alert_dm(
+        sent = await self._send_alert_dm(
             user, uid, kw,
             title=f"🔎 Bestehende Angebote zu »{raw}«",
             intro=f"Ich habe **{len(matches)}** noch offene Angebote der letzten {OFFER_BACKFILL_DAYS} Tage gefunden:",
             lines=lines)
+        # Als gesehen merken, wenn zugestellt oder DMs gesperrt; bei einem vorübergehenden
+        # Fehler nicht – dann meldet der Scanner/ein neuer Rückblick sie noch.
+        if sent is not None:
+            await execute_many(self.bot, "INSERT OR IGNORE INTO offer_alert_seen (user_id, message_id, keyword) "
+                               "VALUES (?,?,?)", [(uid, str(m.id), kw) for m, _ in matches])
         return len(matches)
 
     @tasks.loop(minutes=10)
     async def scan_offers(self):
-        """Vorwärts-Scanner: neue Angebote (älter als der Puffer) gegen alle
-        hinterlegten Schlagworte prüfen und offene Treffer per PN melden."""
+        """Vorwärts-Scanner. Fehler werden geloggt, die Schleife läuft weiter."""
+        try:
+            await self._scan_once()
+        except Exception as e:
+            logger.error("❌ offer_alerts scan fehlgeschlagen: %s", e, exc_info=True)
+
+    async def _scan_once(self):
+        """Neue Angebote (älter als der Puffer) gegen alle hinterlegten Schlagworte
+        prüfen und offene Treffer per PN melden."""
         if not OFFER_CHANNEL_ID:
             return
         ch = self.bot.get_channel(OFFER_CHANNEL_ID)
@@ -614,8 +631,8 @@ class OfferAlertsCog(commands.Cog, name="OfferAlerts"):
             async for m in ch.history(after=discord.Object(id=int(cursor)), oldest_first=True, limit=None):
                 if m.created_at > cutoff:
                     break                      # noch im Review-Puffer -> später erneut
-                new_cursor = m.id
                 if m.author.bot or m.webhook_id:
+                    new_cursor = m.id
                     continue
                 # Nachtruhe (23–9) bzw. Admin-⏸️: zurückstellen statt melden. Der
                 # Cursor läuft trotzdem weiter (blockiert nicht); nachgeliefert wird
@@ -623,8 +640,9 @@ class OfferAlertsCog(commands.Cog, name="OfferAlerts"):
                 reason = await self._defer_reason(m)
                 if reason:
                     await self._add_deferred(m.id, reason)
-                    continue
-                await self._process_hits(m, by_kw, distinct)
+                else:
+                    await self._process_hits(m, by_kw, distinct)
+                new_cursor = m.id              # erst nach erfolgreicher Verarbeitung weiter
         except Exception as e:
             logger.warning("offer_alerts scan: %s", e)
         if new_cursor != int(cursor):
@@ -659,8 +677,9 @@ class OfferAlertsCog(commands.Cog, name="OfferAlerts"):
             await self._del_deferred(mid)
 
     async def _release_quiet(self, ch):
-        """Angebote aus der persönlichen Ruhezeit nachliefern, sobald sie vorbei ist,
-        aber nur, wenn das Angebot noch offen ist und das Schlagwort noch besteht."""
+        """Angebote aus der persönlichen Ruhezeit (oder nach einem vorübergehenden
+        PN-Fehler) nachliefern, aber nur, wenn das Angebot noch offen ist und das
+        Schlagwort noch besteht."""
         rows = await execute_db(self.bot,
             "SELECT q.user_id, q.message_id, q.keyword, q.keyword_raw FROM quiet_offer_queue q "
             "JOIN offer_keywords k ON k.user_id=q.user_id AND k.keyword=q.keyword", fetch=True) or []
@@ -675,6 +694,10 @@ class OfferAlertsCog(commands.Cog, name="OfferAlerts"):
                 m = None
             except Exception:
                 continue                       # transient -> später erneut
+            if m is not None and m.created_at < discord.utils.utcnow() - timedelta(days=_RETRY_DAYS):
+                logger.info("offer_alerts: Nachlieferung %s an %s verworfen (älter als %d Tage)",
+                            r["message_id"], r["user_id"], _RETRY_DAYS)
+                m = None
             await execute_db(self.bot, "DELETE FROM quiet_offer_queue WHERE user_id=? AND message_id=? AND keyword=?",
                              (r["user_id"], r["message_id"], r["keyword"]), commit=True)
             if m is None:
@@ -699,18 +722,31 @@ class OfferAlertsCog(commands.Cog, name="OfferAlerts"):
             await execute_db(self.bot, "INSERT OR IGNORE INTO quiet_offer_queue (user_id, message_id, keyword, keyword_raw) "
                              "VALUES (?,?,?,?)", (uid, str(m.id), kw, raw), commit=True)
             return
-        await execute_db(self.bot, "INSERT OR IGNORE INTO offer_alert_seen (user_id, message_id, keyword) VALUES (?,?,?)",
-                         (uid, str(m.id), kw), commit=True)
         try:
             user = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
-        except Exception:
+        except (ValueError, discord.NotFound):
+            user = None                        # Person gibt es nicht mehr → nicht erneut versuchen
+        except Exception as e:
+            logger.warning("offer_alerts: User %s nicht abrufbar, später erneut: %s", uid, e)
+            await self._queue_retry(uid, m, kw, raw)
             return
-        when = berlin_from_dt(m.created_at, "%d.%m.%Y %H:%M")
-        snip = (line or m.content or "").strip().replace("\n", " ")[:200]
-        await self._send_alert_dm(user, uid, kw,
-                                  title=f"🔔 Neues Angebot zu »{raw}«",
-                                  intro=f"[{when}] {snip}",
-                                  lines=[m.jump_url])
+        sent = False
+        if user is not None:
+            when = berlin_from_dt(m.created_at, "%d.%m.%Y %H:%M")
+            snip = (line or m.content or "").strip().replace("\n", " ")[:200]
+            sent = await self._send_alert_dm(user, uid, kw,
+                                             title=f"🔔 Neues Angebot zu »{raw}«",
+                                             intro=f"[{when}] {snip}",
+                                             lines=[m.jump_url])
+        if sent is None:
+            await self._queue_retry(uid, m, kw, raw)   # vorübergehend → beim nächsten Scan erneut
+            return
+        await execute_db(self.bot, "INSERT OR IGNORE INTO offer_alert_seen (user_id, message_id, keyword) VALUES (?,?,?)",
+                         (uid, str(m.id), kw), commit=True)
+
+    async def _queue_retry(self, uid: str, m: discord.Message, kw: str, raw: str):
+        await execute_db(self.bot, "INSERT OR IGNORE INTO quiet_offer_queue (user_id, message_id, keyword, keyword_raw) "
+                         "VALUES (?,?,?,?)", (uid, str(m.id), kw, raw), commit=True)
 
     # ── Reaktions-Lebenszyklus (✅ erledigt / 🔄 weiter) ───────────────────────
     @commands.Cog.listener()

@@ -276,7 +276,10 @@ class AiChatCog(commands.Cog):
 
     @tasks.loop(minutes=5)
     async def credit_notice_loop(self) -> None:
-        await self.send_credit_notices()
+        try:
+            await self.send_credit_notices()
+        except Exception as e:                       # Schleife darf nicht sterben
+            logger.error("🤖 [AI-Chat] Gutschrift-PNs fehlgeschlagen: %s", e, exc_info=True)
 
     async def send_credit_notices(self) -> int:
         """Schickt je verbrauchter Gutschrift einmal eine PN (auch bei gesperrten DMs als erledigt markiert)."""
@@ -288,8 +291,12 @@ class AiChatCog(commands.Cog):
                 lang = await get_user_lang(self.bot, c["user_id"], None)
                 await user.send(l10n.get("ai_credit_used_dm", lang, amount=c["amount_usd"]))
                 sent += 1
-            except Exception as e:
+            except (discord.Forbidden, discord.NotFound) as e:
                 logger.info("🤖 [AI-Chat] Gutschrift-PN an %s nicht möglich: %s", c["user_id"], e)
+            except Exception as e:                   # vorübergehend → beim nächsten Lauf erneut
+                logger.warning("🤖 [AI-Chat] Gutschrift-PN an %s fehlgeschlagen, neuer Versuch: %s",
+                               c["user_id"], e)
+                continue
             mark_credit_notified(c["id"])
         return sent
 
@@ -353,8 +360,9 @@ class AiChatCog(commands.Cog):
         if not message.reference or not message.reference.message_id:
             return None
         ref_id = message.reference.message_id
-        # Nur wenn wir tatsächlich AI-Chat-Historie für diese ID haben
-        if load_conversation(ref_id) is not None:
+        # Nur wenn wir tatsächlich AI-Chat-Historie für diese ID haben – und sie dieser
+        # Person gehört (Antwort auf fremde KI-Antwort = neues Gespräch, kein fremder Verlauf)
+        if load_conversation(ref_id, message.author.id) is not None:
             return ref_id
         return None
 
@@ -659,18 +667,23 @@ class AiChatCog(commands.Cog):
             default=None,
         ),
     ) -> None:
-        """Setzt das Tagesbudget für einen User oder global auf 0 zurück."""
-        import sqlite3 as _sq
-        today = __import__("datetime").datetime.now(
-            __import__("datetime").timezone.utc
-        ).strftime("%Y-%m-%d")
-
-        target_uid = user.id if user else 0
-        with _sq.connect(str(cfg.DB_FILE)) as con:
-            con.execute(
-                "UPDATE ai_chat_budget SET cost_usd=0.0 WHERE date=? AND user_id=?",
-                (today, target_uid),
-            )
+        """Setzt das Tagesbudget für einen User oder global zurück. Global nur der Betreiber
+        (BOARD_OWNER_ID): umgesetzt als Erhöhung des heutigen Tageslimits um den bisherigen
+        Verbrauch – die Tageswerte bleiben stehen, Monats- und Jahressumme stimmen weiter."""
+        from utils import ai_chat as A
+        if user is None:
+            if not (cfg.BOARD_OWNER_ID and ctx.author.id == cfg.BOARD_OWNER_ID):
+                await ctx.respond("❌ Das globale Budget kann nur der Betreiber zurücksetzen "
+                                  "(`/ai_budget erhoehen zeitraum:heute`).", ephemeral=True)
+                return
+            used = A.get_global_cost_today() - (A.daily_limit() - cfg.AI_CHAT_DAILY_BUDGET_USD)
+            if used > 0:
+                A.add_budget_extra("day", used, "ai_reset", ctx.author.id)
+        else:
+            with A._db() as con:
+                con.execute("UPDATE ai_chat_budget SET cost_usd=0.0 WHERE date=? AND user_id=?",
+                            (A._today(), user.id))
+        logger.info("🤖 [AI-Chat] /ai_reset %s durch %s", f"user={user.id}" if user else "global", ctx.author.id)
 
         lang  = await get_user_lang(self.bot, ctx.author.id, ctx.guild_id)
         label = f"<@{user.id}>" if user else "global"

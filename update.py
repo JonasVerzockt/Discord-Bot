@@ -64,6 +64,7 @@ VENV     = os.getenv("VENV", os.path.join(REPO_DIR, ".venv"))
 PREFLIGHT = os.getenv("UPDATE_PREFLIGHT", "true").lower() not in ("0", "false", "no")
 RESTART_CMD = shlex.split(os.getenv("RESTART_CMD", f"sudo /usr/bin/systemctl restart {SERVICE}"))
 REJECTED_FILE = os.path.join(REPO_DIR, "data", ".update_rejected")
+NOTIFIED_FILE = os.path.join(REPO_DIR, "data", ".update_notified")   # „Grund|Commit“ der letzten Fehler-DM
 DISCORD_API = os.getenv("DISCORD_API_BASE", "https://discord.com/api/v10")
 
 
@@ -133,6 +134,27 @@ def notify_owner(text: str) -> bool:
 
 
 # ── Abgelehnte Commits merken (kein Dauer-Neuversuch alle 5 Minuten) ─────────
+def _fail_notify(msg: str, remote: str) -> "None":
+    """Abbruch mit DM an den Owner – pro Commit und Grund nur EINMAL (das Skript läuft
+    alle paar Minuten; ohne Merker käme die gleiche DM jedes Mal)."""
+    key = f"{msg.split(':')[0]}|{remote}"
+    try:
+        with open(NOTIFIED_FILE, encoding="utf-8") as f:
+            seen = f.read().strip()
+    except OSError:
+        seen = ""
+    if seen != key:
+        if notify_owner(f"⚠️ **Auto-Deploy abgebrochen** – `{remote[:7]}`\n{msg}\n"
+                        f"Der Bot läuft unverändert weiter."):
+            try:
+                os.makedirs(os.path.dirname(NOTIFIED_FILE), exist_ok=True)
+                with open(NOTIFIED_FILE, "w", encoding="utf-8") as f:
+                    f.write(key + "\n")
+            except OSError as e:
+                print(f"Hinweis: DM-Merker nicht geschrieben: {e}", file=sys.stderr)
+    _fail(msg)
+
+
 def _read_rejected() -> str:
     try:
         with open(REJECTED_FILE, encoding="utf-8") as f:
@@ -178,7 +200,14 @@ def _preflight() -> tuple[bool, str]:
 def _rollback(local: str, remote: str, req_changed: bool, reason: str) -> int:
     """Zurück auf den vorherigen Commit (inkl. Pakete), Commit merken, Owner informieren."""
     print(f"ROLLBACK auf {local[:7]}: {reason}", file=sys.stderr)
-    run(["git", "reset", "--hard", local], check=False)
+    reset = run(["git", "reset", "--hard", local], check=False)
+    if reset.returncode != 0:
+        # Stand unklar: nichts weiter anfassen, Bot nicht neu starten, Owner sofort informieren
+        _write_rejected(remote)
+        notify_owner(f"❌ **Auto-Deploy: Rollback fehlgeschlagen** (git reset, Code {reset.returncode}).\n"
+                     f"Arbeitsverzeichnis `{REPO_DIR}` prüfen! Der laufende Bot wurde nicht neu gestartet.\n"
+                     f"Ursprünglicher Grund:\n```\n{reason[-1200:]}\n```")
+        return 1
     if req_changed:
         try:
             _pip_install()                       # vorherige Paketversionen wiederherstellen
@@ -220,7 +249,7 @@ def main() -> int:
     dirty_worktree = run(["git", "diff", "--quiet"], check=False).returncode != 0
     dirty_index    = run(["git", "diff", "--cached", "--quiet"], check=False).returncode != 0
     if dirty_worktree or dirty_index:
-        _fail(f"Lokale, uncommittete Änderungen in {REPO_DIR} – Deploy abgebrochen.")
+        _fail_notify(f"Lokale, uncommittete Änderungen in {REPO_DIR}: Deploy abgebrochen.", remote)
 
     # Merken, ob sich requirements.txt ändert (vor dem Merge).
     req_changed = bool(git_out("diff", "--name-only", local, remote, "--", "requirements.txt"))
@@ -228,7 +257,7 @@ def main() -> int:
     try:
         run(["git", "merge", "--ff-only", f"origin/{BRANCH}"])
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
-        _fail(f"git merge --ff-only fehlgeschlagen (kein Fast-Forward möglich?): {e}")
+        _fail_notify(f"git merge --ff-only fehlgeschlagen (kein Fast-Forward möglich?): {e}", remote)
 
     if req_changed:
         print("requirements.txt geändert – installiere Abhängigkeiten...")

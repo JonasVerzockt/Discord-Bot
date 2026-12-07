@@ -175,8 +175,8 @@ def country_name(lang: str, iso: str) -> str:
 
 
 def flash_text(lang: str, code: str, n: str = "", s: str = "") -> str:
-    """Übersetzt einen Flash-Code (?m=code). Unbekannte Codes werden unverändert
-    zurückgegeben (Abwärtskompatibilität: alte Volltext-Meldungen bleiben lesbar)."""
+    """Übersetzt einen Flash-Code (?m=code). Unbekannte Codes ergeben "" – sonst ließe
+    sich über einen präparierten Link beliebiger Text als offizielle Meldung einblenden."""
     if not code:
         return ""
     if code == "imported":
@@ -185,4 +185,4 @@ def flash_text(lang: str, code: str, n: str = "", s: str = "") -> str:
     key = "flash_" + code
     if key in T:
         return translate(lang, key)
-    return code   # unbekannt -> unverändert anzeigen (z.B. alter Volltext)
+    return ""

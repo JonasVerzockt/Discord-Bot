@@ -152,3 +152,12 @@ def test_local_changes_block_deploy(env):
     code, out, restarted = env["update"]()
     assert code == 1 and not restarted and env["head"]() == old
     assert "uncommittete" in out
+
+
+def test_local_changes_notify_owner_once(env):
+    env["commit"]("gut", {"a.txt": "1"})
+    (env["deploy"] / "requirements.txt").write_text("lokal geändert\n", encoding="utf-8")
+    env["update"]()
+    env["update"]()                                              # Cron-Lauf 5 Minuten später
+    msgs = [c[1]["content"] for c in env["dm"] if c[0].endswith("/messages")]
+    assert len(msgs) == 1 and "uncommittete" in msgs[0] and "abgebrochen" in msgs[0]

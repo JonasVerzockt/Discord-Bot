@@ -23,6 +23,7 @@ Aus cogs/board.py herausgelöst (5.0.0); Logik unverändert.
 import hashlib
 import hmac
 import random
+import secrets
 import re
 import time
 from collections import defaultdict
@@ -37,26 +38,40 @@ from config import (
 from utils.web_keys import BOT_KEY
 
 
+_CAPTCHA_TTL = 30 * 60                                 # Aufgabe gilt 30 Minuten
+_captcha_used: dict[str, int] = {}                     # Einmal-Kennung → Ablauf (gegen Wiederverwendung)
+
+
 def _make_captcha() -> tuple[str, str]:
-    """Zufällige kleine Rechenaufgabe als leichter Bot-Schutz. Stateless: Rückgabe
-    (Frage, signierte Antwort). Die Antwort selbst steht nie im Klartext im Formular –
-    nur ihr HMAC; bei der Prüfung wird der HMAC der eingegebenen Zahl verglichen."""
+    """Zufällige kleine Rechenaufgabe als leichter Bot-Schutz. Rückgabe (Frage, Signatur
+    „Ablauf.Kennung.HMAC“). Die Antwort steht nie im Klartext im Formular – nur ihr HMAC,
+    gebunden an Ablaufzeit und eine Einmal-Kennung: eine einmal gelöste Aufgabe lässt sich
+    weder später noch mehrfach wiederverwenden."""
     a, b = random.randint(2, 9), random.randint(2, 9)
     op = random.choice(["+", "-", "×"])
     if op == "-" and b > a:
         a, b = b, a
     ans = a + b if op == "+" else (a - b if op == "-" else a * b)
-    return f"{a} {op} {b}", _hmac("captcha", str(ans))
+    exp, nonce = int(time.time()) + _CAPTCHA_TTL, secrets.token_hex(8)
+    return f"{a} {op} {b}", f"{exp}.{nonce}.{_hmac('captcha', str(ans), str(exp), nonce)}"
 
 
 def _captcha_ok(form) -> bool:
-    sig = form.get("captcha_sig", "")
-    raw = (form.get("captcha") or "").strip().replace(" ", "")
     try:
-        val = str(int(raw))
+        exp_s, nonce, sig = (form.get("captcha_sig") or "").split(".", 2)
+        exp = int(exp_s)
+        val = str(int((form.get("captcha") or "").strip().replace(" ", "")))
     except (TypeError, ValueError):
         return False
-    return bool(sig) and hmac.compare_digest(sig, _hmac("captcha", val))
+    now = int(time.time())
+    for k in [k for k, e in _captcha_used.items() if e < now]:
+        _captcha_used.pop(k, None)                     # abgelaufene Kennungen vergessen
+    if exp < now or nonce in _captcha_used:
+        return False
+    if not hmac.compare_digest(sig, _hmac("captcha", val, exp_s, nonce)):
+        return False
+    _captcha_used[nonce] = exp
+    return True
 # Cookies mit „Secure“ setzen (Browser sendet sie dann nur über HTTPS), sobald das Board
 # öffentlich per HTTPS erreichbar ist. Bewusst aus BOARD_PUBLIC_URL statt req.secure: hinter
 # dem Reverse-Proxy (TLS endet dort) sieht der Bot nur http. Lokal über http bleibt es aus.
@@ -118,8 +133,19 @@ def _hmac(*parts: str) -> str:
 
 
 def _ip(req):
+    """Client-IP. X-Forwarded-For zählt nur, wenn die Verbindung von einem vertrauten Proxy
+    kommt (BOARD_TRUSTED_PROXIES); dann gilt der rechteste Eintrag, der kein vertrauter
+    Proxy ist – den hat unser Proxy selbst angehängt. Weiter links stehende Einträge kann
+    der Client frei setzen und werden ignoriert."""
+    import config as _c
+    remote = req.remote or "0.0.0.0"
     xff = req.headers.get("X-Forwarded-For", "")
-    return xff.split(",")[0].strip() if xff else (req.remote or "0.0.0.0")
+    if not xff or remote not in _c.BOARD_TRUSTED_PROXIES:
+        return remote
+    for hop in reversed([h.strip() for h in xff.split(",") if h.strip()]):
+        if hop not in _c.BOARD_TRUSTED_PROXIES:
+            return hop
+    return remote
 
 
 _ADMIN_TTL = 7 * 86400                               # Admin-Sitzung: 7 Tage

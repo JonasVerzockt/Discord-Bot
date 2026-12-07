@@ -208,6 +208,29 @@ def index(force: bool = False) -> dict:
 
 # ── Suche ─────────────────────────────────────────────────────────────────────
 _UNSPEC_WORDS = {"sp", "sp.", "spp", "spp.", "cf", "cf.", "aff", "aff.", "species"}
+# Wörter, die in Shop-Titeln hinter der Gattung stehen, aber kein Artname sind
+# („Messor colony 5 workers“, „Camponotus 5 queens“, „Lasius starter set“)
+_NOT_EPITHET = {
+    "colony", "colonies", "kolonie", "kolonien", "queen", "queens", "königin", "koenigin", "königinnen",
+    "worker", "workers", "arbeiterin", "arbeiterinnen", "brood", "brut", "eggs", "eier", "larvae", "pupae",
+    "starter", "set", "kit", "nest", "nests", "formicarium", "formikarium", "box", "pack", "package",
+    "gyne", "gynes", "major", "majors", "minor", "minors", "soldier", "soldiers", "alates", "alate",
+    "with", "without", "and", "und", "mit", "ohne", "plus", "inkl", "incl", "from", "von", "aus",
+    "new", "neu", "big", "large", "small", "mini", "the", "for", "per", "pcs", "stk", "stück", "only",
+    "hormiga", "hormigas", "fourmi", "fourmis", "colonia", "reina", "obreras", "regina", "operaie",
+    "kolonia", "królowa", "mrówki", "robotnice",
+}
+
+
+def _is_epithet(word: str) -> bool:
+    w = word.lower().rstrip(".")
+    if w in _NOT_EPITHET or len(w) < 3 or not w.isalpha():
+        return False
+    try:
+        from utils.swarm_resolve import FILLER          # „queens“, „workers“, Monatsnamen, …
+        return w not in FILLER
+    except Exception:
+        return True
 _WORD = re.compile(r"[A-Za-zÄÖÜäöüß]+\.?")
 
 
@@ -225,7 +248,7 @@ def _raw_binomial(text: str, genus: str | None = None) -> tuple[str, str] | None
         ep = toks[i + 1]
         if ep.lower() in _UNSPEC_WORDS:
             return t.capitalize(), "sp."
-        if ep.islower() and len(ep.rstrip(".")) >= 3:
+        if ep.islower() and _is_epithet(ep):
             return t.capitalize(), ep.rstrip(".")
         if genus:
             return t.capitalize(), "sp."

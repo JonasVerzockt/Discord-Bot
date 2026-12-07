@@ -43,6 +43,7 @@ from utils.map_store import _delete_entry, _delete_rsvps
 logger = logging.getLogger(__name__)
 
 _MONTH_DAYS = 30.44
+_GEODATA_RETRY_S = 6 * 3600        # nach einem fehlerhaften Geodaten-Lauf einmal erneut
 
 
 def _parse(ts: str):
@@ -71,6 +72,9 @@ class MapTasksCog(commands.Cog, name="MapTasks"):
         self.rsvp_reminder.cancel()
         if MAP_GEODATA_AUTO:
             self.geodata_refresh.cancel()
+        retry = getattr(self, "_geodata_retry", None)
+        if retry and not retry.done():
+            retry.cancel()
 
     # ── Sofort-Löschung bei Austritt ──────────────────────────────────────────
     @commands.Cog.listener()
@@ -207,12 +211,29 @@ class MapTasksCog(commands.Cog, name="MapTasks"):
     # ── Geodaten selbst bereitstellen & aktuell halten ────────────────────────
     @tasks.loop(hours=720)   # Intervall wird in __init__ aus MAP_GEODATA_REFRESH_DAYS gesetzt
     async def geodata_refresh(self):
+        if await self._geodata_once():
+            return
+        # Fehler: nicht erst nach MAP_GEODATA_REFRESH_DAYS erneut, sondern einmal nach ein paar Stunden
+        if not getattr(self, "_geodata_retry", None) or self._geodata_retry.done():
+            self._geodata_retry = asyncio.get_running_loop().create_task(self._geodata_retry_later())
+
+    async def _geodata_retry_later(self):
+        await asyncio.sleep(_GEODATA_RETRY_S)
+        await self._geodata_once()
+
+    async def _geodata_once(self) -> bool:
+        """Ein Lauf; True = ohne Fehler. Fehlerzeilen (✗) als Warnung loggen."""
         try:
             lines = await asyncio.to_thread(map_geodata.refresh)   # Leaflet + GeoJSON + GeoNames-PLZ
             geo.load()                       # PLZ-Datensatz nach Aktualisierung neu laden
-            logger.info("🗺️ Geodaten-Refresh: %s", " · ".join(lines))
         except Exception as e:
             logger.warning("🗺️ Geodaten-Refresh fehlgeschlagen: %s", e)
+            return False
+        bad = [ln for ln in lines if ln.startswith(("✗", "⚠"))]
+        if bad:
+            logger.warning("🗺️ Geodaten-Refresh mit Problemen: %s", " · ".join(bad))
+        logger.info("🗺️ Geodaten-Refresh: %s", " · ".join(lines))
+        return not any(ln.startswith("✗") for ln in lines)
 
     @geodata_refresh.before_loop
     async def _before_geodata(self):

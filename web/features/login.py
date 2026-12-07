@@ -155,4 +155,5 @@ async def h_map_callback(req):
 async def h_map_logout(req):
     resp = _map_lang_redirect("/map", pick_lang(req))
     resp.del_cookie(_MEMBER_COOKIE)
+    resp.del_cookie(_ADMIN_COOKIE)          # ein Login setzt beide → Abmelden entfernt beide
     raise resp

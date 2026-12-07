@@ -99,8 +99,10 @@ async def h_chat_send(req):
     try:
         body = await req.json()
     except Exception:
+        body = None
+    if not isinstance(body, dict) or not isinstance(body.get("msg", ""), str):
         return web.json_response({"answer": translate(lang, "chat_error")}, status=400)
-    msg = str(body.get("msg") or "").strip()
+    msg = (body.get("msg") or "").strip()
     if not msg:
         return web.json_response({"answer": l10n.get("ai_err_empty", lang)})
     if len(msg) > cfg.AI_CHAT_MAX_INPUT_CHARS:
@@ -108,7 +110,8 @@ async def h_chat_send(req):
             "ai_msg_too_long", lang, length=f"{len(msg):,}", max=f"{cfg.AI_CHAT_MAX_INPUT_CHARS:,}")})
     models, pre = await asyncio.to_thread(_chat_models, req.app[BOT_KEY], uid, lang)
     prev = await asyncio.to_thread(_owned_conv, uid, body.get("conv"))
-    model = body.get("model") if body.get("model") in {m["id"] for m in models} else pre
+    want = body.get("model")
+    model = want if isinstance(want, str) and want in {m["id"] for m in models} else pre
     if prev:                                       # Fortsetzung: Modell des Verlaufs
         from utils.ai_chat import load_conversation_model
         model = load_conversation_model(prev) or model

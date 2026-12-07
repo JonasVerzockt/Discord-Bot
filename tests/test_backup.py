@@ -112,3 +112,26 @@ def test_health_tile_states(bk, monkeypatch):
     monkeypatch.setattr(B, "BACKUP_ENABLED", False)
     assert B.health_tile(now, backups)["state"] == "off"
     assert B.run_backup(TODAY, backups)["status"] == "disabled"
+
+
+def test_failed_backup_keeps_old_backups(bk):
+    """Schlägt das Backup tagelang fehl, dürfen die alten (guten) nicht wegrotiert werden."""
+    B, data, backups = bk
+    for i in range(1, 11):
+        (backups / (TODAY - timedelta(days=i)).isoformat()).mkdir(parents=True)
+    (data / "board.db").write_bytes(b"keine datenbank")
+    for suffix in ("-wal", "-shm"):
+        (data / ("board.db" + suffix)).unlink(missing_ok=True)
+    assert B.run_backup(TODAY, backups, min_free=0)["status"] == "failed"
+    assert len([d for d in backups.iterdir() if d.is_dir() and d.name[:4].isdigit()]) == 10
+
+
+def test_backup_never_raises(bk, monkeypatch):
+    B, data, backups = bk
+
+    def gone(p):
+        raise OSError("Datenträger weg")
+    monkeypatch.setattr(B, "_free_bytes", gone)
+    res = B.run_backup(TODAY, backups, min_free=0)
+    assert res["status"] == "failed" and "Datenträger" in res["reason"]
+    assert B.read_last(backups)["status"] == "failed"

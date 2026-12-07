@@ -489,6 +489,12 @@ class Swarm(commands.Cog):
     # ── Unklares im Hintergrund klären (nach dem Einlesen alter Nachrichten) ──
     @tasks.loop(minutes=10)
     async def resolve_loop(self):
+        try:
+            await self._resolve_once()
+        except Exception as e:                     # Schleife darf nicht stehen bleiben
+            logger.error("🪽 Schwarmflug · Klärung unklarer Meldungen fehlgeschlagen: %s", e, exc_info=True)
+
+    async def _resolve_once(self):
         ch = self.bot.get_channel(SWARM_CHANNEL_ID)
         if ch is None:
             return
@@ -718,6 +724,12 @@ class Swarm(commands.Cog):
     # ── Orte im Hintergrund auflösen (nach dem Einlesen) ─────────────────────
     @tasks.loop(minutes=5)
     async def geo_loop(self):
+        try:
+            await self._geo_once()
+        except Exception as e:                     # Schleife darf nicht stehen bleiben
+            logger.error("🪽 Schwarmflug · Ortsauflösung fehlgeschlagen: %s", e, exc_info=True)
+
+    async def _geo_once(self):
         rows = [dict(r) for r in await execute_db(self.bot,
             "SELECT place, country, region, COUNT(*) AS n FROM swarm_reports WHERE place<>'' AND lat IS NULL "
             "AND geo_src IS NULL GROUP BY place, country, region ORDER BY n DESC LIMIT 200", fetch=True) or []]
@@ -798,6 +810,12 @@ class Swarm(commands.Cog):
     # ── Schwarmflug-Alarm ────────────────────────────────────────────────────
     @tasks.loop(minutes=5)
     async def alert_loop(self):
+        try:
+            await self._alert_once()
+        except Exception as e:                     # Schleife darf nicht stehen bleiben
+            logger.error("🪽 Schwarmflug · Alarm-PNs fehlgeschlagen: %s", e, exc_info=True)
+
+    async def _alert_once(self):
         since = (datetime.now(timezone.utc) - timedelta(hours=_ALERT_WINDOW_H)).strftime("%Y-%m-%d %H:%M:%S")
         reps = [dict(r) for r in await execute_db(self.bot,
             f"SELECT * FROM swarm_reports WHERE posted_at>=? AND indoor=0 AND {S.DACH_SQL}", (since,), fetch=True) or []]
@@ -850,11 +868,8 @@ class Swarm(commands.Cog):
             uid = r["user_id"]
             if is_quiet(uid) or str(uid) == str(start["author_id"]):
                 continue                   # Ruhezeit: beim nächsten Lauf erneut
-            await execute_db(self.bot, "INSERT OR IGNORE INTO swarm_alert_sent (user_id, message_id) VALUES (?,?)",
-                             (uid, key), commit=True)
-            try:
-                user = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
-                lang = await get_user_lang(self.bot, uid, None)
+
+            def embed_for(lang):
                 where = S.region_name(start["country"], start["region"]) if start["region"] else "?"
                 fd = start["flight_date"]
                 e = discord.Embed(title=l10n.get("swarm_start_title", lang, y=start["year"]), color=EMBED_COLOR,
@@ -864,9 +879,11 @@ class Swarm(commands.Cog):
                     e.add_field(name="Discord", value=f"https://discord.com/channels/{gid}/{SWARM_CHANNEL_ID}/{start['message_id']}")
                 if BOARD_PUBLIC_URL:
                     e.set_footer(text=l10n.get("swarm_alert_footer", lang, url=f"{BOARD_PUBLIC_URL}/konto#schwarmflug"))
-                await user.send(embed=e)
-            except Exception:
-                pass
+                return e
+            if await self._dm(uid, embed_for, "Saisonstart-PN") is None:
+                continue                   # vorübergehend → nächster Lauf
+            await execute_db(self.bot, "INSERT OR IGNORE INTO swarm_alert_sent (user_id, message_id) VALUES (?,?)",
+                             (uid, key), commit=True)
 
     # ── Wetter zur Flugzeit (Open-Meteo) ─────────────────────────────────────
     @tasks.loop(minutes=20)
@@ -986,10 +1003,8 @@ class Swarm(commands.Cog):
                     a["country"] == r["country"] and (not a["region"] or a["region"] == r["region"]))) for a in al)]
             if not hits:
                 continue
-            await execute_db(self.bot, "INSERT OR IGNORE INTO fc_sent (user_id, day) VALUES (?,?)", (uid, day), commit=True)
-            try:
-                user = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
-                lang = await get_user_lang(self.bot, uid, None)
+
+            def embed_for(lang, hits=hits):
                 d = date.fromisoformat(day)
                 e = discord.Embed(title=l10n.get("fc_dm_title", lang, d=d.strftime("%d.%m.")), color=EMBED_COLOR,
                                   description=l10n.get("fc_dm_intro", lang) + "\n" +
@@ -997,9 +1012,10 @@ class Swarm(commands.Cog):
                                   l10n.get("fc_disclaimer", lang))
                 if BOARD_PUBLIC_URL:
                     e.set_footer(text=l10n.get("fc_dm_footer", lang, url=f"{BOARD_PUBLIC_URL}/konto#schwarmflug"))
-                await user.send(embed=e)
-            except Exception:
-                pass
+                return e
+            if await self._dm(uid, embed_for, "Prognose-PN") is None:
+                continue                   # vorübergehend → nächster 10-Minuten-Lauf bis 21 Uhr
+            await execute_db(self.bot, "INSERT OR IGNORE INTO fc_sent (user_id, day) VALUES (?,?)", (uid, day), commit=True)
 
     async def _forecast_post(self, day: str):
         """Ein Post am Vorabend, nur bei sehr guten Chancen (Stufe 3, nur gelernte Modelle)."""
@@ -1108,15 +1124,30 @@ class Swarm(commands.Cog):
         view = SwarmWizard(ctx.author.id, lang, art.strip(), reg_txt, bool(role))
         await ctx.send_modal(_SwPart1(view))
 
+    async def _dm(self, uid, embed_for, what: str):
+        """PN mit dem Embed aus embed_for(lang). True = zugestellt, False = endgültig nicht
+        zustellbar (DMs gesperrt / Person weg), None = vorübergehender Fehler → später erneut."""
+        try:
+            user = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
+            lang = await get_user_lang(self.bot, uid, None)
+            await user.send(embed=embed_for(lang))
+            return True
+        except (discord.Forbidden, discord.NotFound, ValueError) as e:
+            logger.info("🪽 %s an %s nicht zustellbar: %s", what, uid, e)
+            return False
+        except Exception as e:
+            logger.warning("🪽 %s an %s fehlgeschlagen, neuer Versuch beim nächsten Lauf: %s", what, uid, e)
+            return None
+
     async def _send_alert(self, uid, reps):
+        res = await self._dm(uid, lambda lang: self._alert_embed(lang, reps), "Schwarmflug-Alarm")
+        if res is None:
+            return                                 # nicht als gesendet merken → nächster Lauf
         for r in reps:
             await execute_db(self.bot, "INSERT OR IGNORE INTO swarm_alert_sent (user_id, message_id) VALUES (?,?)",
                              (uid, r["message_id"]), commit=True)
-        try:
-            user = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
-        except Exception:
-            return
-        lang = await get_user_lang(self.bot, uid, None)
+
+    def _alert_embed(self, lang, reps):
         ch = self.bot.get_channel(SWARM_CHANNEL_ID)
         gid = getattr(getattr(ch, "guild", None), "id", None)
         lines = []
@@ -1130,10 +1161,7 @@ class Swarm(commands.Cog):
                           description=l10n.get("swarm_alert_intro", lang) + "\n" + "\n".join(lines))
         if BOARD_PUBLIC_URL:
             e.set_footer(text=l10n.get("swarm_alert_footer", lang, url=f"{BOARD_PUBLIC_URL}/konto#schwarmflug"))
-        try:
-            await user.send(embed=e)
-        except (discord.Forbidden, discord.HTTPException):
-            pass
+        return e
 
     @alert_loop.before_loop
     async def _before(self):

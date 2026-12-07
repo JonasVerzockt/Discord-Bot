@@ -33,6 +33,7 @@ import csv
 import io
 import json
 import logging
+import os
 import math
 import time
 import zipfile
@@ -175,6 +176,22 @@ def _download(url: str, dest: Path, force: bool) -> str:
     return f"✓ {dest.name} ({len(data)} B)"
 
 
+def _partial(dest: Path, errs: list) -> str | None:
+    """Ein Land fehlt: vorhandene vollständige Datei behalten statt sie durch eine
+    lückenhafte zu ersetzen (sonst fehlt z. B. AT für PLZ_MAX_AGE_DAYS Tage)."""
+    if errs and dest.exists():
+        return f"✗ {dest.name}: unvollständig ({'; '.join(errs)}), alte Datei bleibt"
+    return None
+
+
+def _mark_stale(dest: Path) -> None:
+    """Lückenhafte Erstdatei: als veraltet markieren, damit der nächste Lauf neu baut."""
+    try:
+        os.utime(dest, (0, 0))
+    except OSError:
+        pass
+
+
 def _build_plz(force: bool) -> str:
     """Baut data/plz_dach.csv aus den GeoNames-PLZ-Dumps (idempotent, mtime-geprüft)."""
     dest = Path(DATA_DIR) / "plz_dach.csv"
@@ -208,6 +225,9 @@ def _build_plz(force: bool) -> str:
                          "lat": round(lat, 5), "lon": round(lon, 5)})
     if not rows:
         return f"✗ plz_dach.csv: keine GeoNames-Daten ({'; '.join(errs)})"
+    kept = _partial(dest, errs)
+    if kept:
+        return kept
     Path(DATA_DIR).mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".csv.tmp")
     with open(tmp, "w", encoding="utf-8", newline="") as fh:
@@ -215,6 +235,8 @@ def _build_plz(force: bool) -> str:
                            "region_code", "region_name", "lat", "lon"])
         w.writeheader(); w.writerows(rows)
     tmp.replace(dest)
+    if errs:
+        _mark_stale(dest)
     suffix = f" (⚠ {'; '.join(errs)})" if errs else ""
     return f"✓ plz_dach.csv: {len(rows)} PLZ (GeoNames){suffix}"
 
@@ -331,6 +353,9 @@ def _build_cities(force: bool) -> str:
             errs.append(f"{CC}: {e}")
     if not cities:
         return f"✗ {CITIES_FILE.name}: keine GeoNames-Daten ({'; '.join(errs)})"
+    kept = _partial(CITIES_FILE, errs)
+    if kept:
+        return kept
     # Doppelte (gleicher Name, ~gleicher Ort) entfernen, größte zuerst (für Überlappungen).
     seen, uniq = set(), []
     for c in sorted(cities, key=lambda c: -c["p"]):
@@ -340,6 +365,8 @@ def _build_cities(force: bool) -> str:
     tmp = CITIES_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps({"cities": uniq}, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     tmp.replace(CITIES_FILE)
+    if errs:
+        _mark_stale(CITIES_FILE)
     suffix = f" (⚠ {'; '.join(errs)})" if errs else ""
     return f"✓ {CITIES_FILE.name}: {len(uniq)} Orte (GeoNames){suffix}"
 
