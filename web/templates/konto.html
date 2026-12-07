@@ -45,6 +45,12 @@
  <div class=bar style="max-width:420px"><i style="width:{{ d.ai.pct }}%;{% if d.ai.pct >= 90 %}background:#d29922{% endif %}"></i></div>
  <p class=muted style="margin:6px 0 0">{{ t('konto_ai_reset', r=d.ai.reset) }}{% if d.ai.global_pct >= 90 %} · {{ t('konto_ai_global', p=d.ai.global_pct) }}{% endif %}{% if d.ai.month_pct >= 90 %} · {{ t('konto_ai_month', p=d.ai.month_pct, r=d.ai.month_reset) }}{% endif %}{% if d.ai.year_pct >= 90 %} · {{ t('konto_ai_year', p=d.ai.year_pct) }}{% endif %}{% if d.ai.credit and d.ai.credit > 0 %} · 🎁 {{ t('konto_ai_credit', c='%.2f'|format(d.ai.credit)) }}{% endif %}</p>
 </div>{% endif %}
+{% if is_owner %}<div class=chartbox id=betreiber><h4>🛠️ {{ t('konto_owner_h') }}</h4>
+ <p style="margin:2px 0">{{ t('konto_owner_ai_on') if ai_chat_on else t('konto_owner_ai_off') }}</p>
+ <form method=post action="/konto/ki/chat{{ qs() }}" style="margin-top:8px">{{ cs() }}<input type=hidden name=on value="{{ '0' if ai_chat_on else '1' }}">
+ <button type=submit class=btn{% if ai_chat_on %} style="background:#d29922"{% endif %}>{{ t('konto_owner_ai_btn_off') if ai_chat_on else t('konto_owner_ai_btn_on') }}</button></form>
+ <p class=muted style="margin:6px 0 0">{{ t('konto_owner_ai_hint') }}</p>
+</div>{% endif %}
 {% if quiet_now %}<div class=flash style="margin-top:12px">🌙 {{ t('konto_quiet_now', s=d.prefs.quiet_start, e=d.prefs.quiet_end) }}</div>{% endif %}
 </section>
 

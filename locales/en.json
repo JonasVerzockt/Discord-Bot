@@ -329,6 +329,7 @@
   "ai_budget_global_exhausted": "⚠️ The global daily budget is exhausted (${limit:.2f}/day, ${remaining:.4f} left – estimated cost for this request: ~${estimated:.4f}). Reset at {reset}.",
   "ai_budget_user_exhausted": "⚠️ Your personal daily budget is exhausted (${limit:.2f}/day, ${remaining:.4f} left – estimated cost for this request: ~${estimated:.4f}). Reset at {reset}.",
   "ai_budget_month_exhausted": "⚠️ The global monthly budget is exhausted (${limit:.2f}/month, ${remaining:.4f} left – estimated cost for this request: ~${estimated:.4f}). Reset on {reset}.",
+  "ai_chat_disabled": "⛔ The AI chat is currently paused by the operator. Please try again later.",
   "ai_budget_year_exhausted": "⚠️ The global yearly budget is exhausted (${limit:.2f}/year, ${remaining:.4f} left – estimated cost for this request: ~${estimated:.4f}). Reset on {reset}.",
   "ai_budget_retry_hint_year": "➡️ The AI yearly budget is used up. A **cheaper model** may still work, otherwise try again **from January 1st**.",
   "ai_status_year_field": "📆 Global Yearly Budget",
