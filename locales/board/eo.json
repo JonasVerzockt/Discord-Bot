@@ -1017,7 +1017,7 @@
   "fc_run": "Stato: {t}.",
   "fc_resting": "La prognozo ripozas ĝis marto. Ĝis tiam mi lernas el la raportoj kaj la vetero de pasintaj jaroj.",
   "fc_quality_h": "Kiom bona estas la prognozo?",
-  "fc_quality_exp": "Kontrolita per la lastaj du jaroj, retenitaj dum la lernado. „Trafoj“ = kiom pli ofte estis raporto en 15 km dum tagoj kun tre bona ŝanco ol averaĝe. „Distingo“ (AUC): 0,5 = hazardo, 1 = perfekta.",
+  "fc_quality_exp": "Kontrolita per la lastaj du jaroj, retenitaj dum la lernado (ankaŭ la sezona kurbo ne konas tiujn jarojn). „Trafoj“ = kiom pli ofte estis raporto en 15 km dum tagoj kun tre bona ŝanco ol averaĝe, malsupre kiel parto de la tagoj. „Distingo“ (AUC): 0,5 = hazardo, 1 = perfekta. Malsupre por komparo: „sen vetero“ = nur la sezono, „flugtempo“ = nur semajnoj de la ĉefa flugperiodo. Ju pli granda la diferenco al „sen vetero“, des pli la vetero helpas. Oni kalkulas raportojn, ne ĉiun veran flugon.",
   "fc_q_days": "Flugtagoj",
   "fc_q_lift": "Trafoj",
   "fc_q_auc": "Distingo",
@@ -1152,5 +1152,11 @@
   "sw_names_all_q": "Ĉu konfirmi ĉiujn {n} supozitajn korektojn?",
   "sw_names_all_ok": "✅ Ĉiuj supozitaj korektoj konfirmitaj.",
   "sw_names_none": "Ankoraŭ neniuj korektoj.",
-  "sw_prog_blocked": "limo de la veterservo atingita por hodiaŭ, daŭrigo post noktomezo"
+  "sw_prog_blocked": "limo de la veterservo atingita por hodiaŭ, daŭrigo post noktomezo",
+  "fc_q_abs": "{hi} anstataŭ {base}",
+  "fc_q_season": "sen vetero {x}",
+  "fc_q_peak": "flugtempo {x}",
+  "fc_q_test": "en testo: {n}",
+  "fc_q_few_tip": "Malmultaj flugtagoj en la testjaroj – la nombroj povas multe varii.",
+  "fc_q_noprev_tip": "Ankoraŭ neniu antaŭa versio: aperas plej frue 60 tagojn post lernado, kiam oni relernis."
 }
