@@ -370,11 +370,22 @@ def _dec(v) -> str:
 
 
 def _pct(v) -> str:
-    """Anteil als Prozent; kleine Werte mit einer Nachkommastelle (0,4 % statt 0 %)."""
+    """Anteil als Prozent mit zwei gültigen Stellen, damit seltene Meldungen nicht als
+    „0,0 %“ erscheinen (0,018 % statt 0,0 %); unter 0,001 % nur noch „< 0,001 %“."""
     if v is None:
         return "?"
     p = v * 100
-    return (f"{p:.1f}" if p < 10 else f"{p:.0f}").replace(".", ",") + " %"
+    if p == 0:
+        return "0 %"
+    if p < 0.001:
+        return "< 0,001 %"
+    if p >= 10:
+        txt = f"{p:.0f}"
+    elif p >= 1:
+        txt = f"{p:.1f}"
+    else:
+        txt = f"{p:.2g}" if p >= 0.01 else f"{p:.3f}"
+    return txt.replace(".", ",") + " %"
 
 
 async def forecast_ctx(bot, member: bool, q: dict, t) -> dict:
