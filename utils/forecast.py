@@ -78,6 +78,8 @@ RADIUS_KM = 15
 CHUNK = 100
 MIN_POS = 40                              # so viele Flugtage braucht ein Modell
 QUANTS = (0.70, 0.85, 0.95)
+PEAK_SHARE = 0.25                         # Hauptflugzeit: Wochen mit mind. einem Viertel der Spitzenwoche
+FEW_TEST_POS = 20                         # weniger Flugtage in den Testjahren → Kennzahl unsicher
 FEATS = ("season", "temp", "temp2", "hum", "dew", "rain24", "rain48", "rain72", "dp12", "wind", "cloud",
          "rad", "tmax", "soil_t", "soil_m", "act")
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -597,6 +599,11 @@ def _vec(f: dict, season: float, act: float) -> list:
             f.get("soil_t"), f.get("soil_m"), math.log1p(act)]
 
 
+def _with_season(x: list, season: float) -> list:
+    """Merkmalsvektor mit anderer Saisonkurve (erster Eintrag von _vec ist log(season))."""
+    return [math.log(season)] + x[1:]
+
+
 def _fit(X, y, sw=None, lam=1.0, iters=30):
     """L2-logistische Regression (Newton). Fehlende Werte → Mittelwert; sw = Stichprobengewichte."""
     import numpy as np
@@ -721,12 +728,17 @@ def _learn_one(name, lst, trows, weeks, near, pts, test_years, info) -> dict:
     if npos < MIN_POS or len(X) < 500:
         return {"kind": "rule", "params": base, "n_pos": npos, "n_obs": len(X)}
     auc = hit_hi = hit_base = None
+    ev: dict = {}
     if test_years:
         tr = [i for i, yy in enumerate(yrs) if yy not in test_years]
         te = [i for i, yy in enumerate(yrs) if yy in test_years]
         if sum(y[i] for i in tr) >= MIN_POS // 2 and sum(y[i] for i in te) >= 5:
-            m0 = _fit([X[i] for i in tr], [y[i] for i in tr], [w[i] for i in tr])
-            sc = [_prob(m0, X[i]) for i in te]
+            # Saisonkurve für die Prüfung nur aus den Lernjahren – sonst „kennt“ das Modell die Testjahre schon
+            curve_tr = _season_curve([S._week(r["flight_date"]) for r in lst
+                                      if str(r["flight_date"])[:4] not in test_years])
+            Xe = {i: _with_season(X[i], curve_tr[weeks[i]]) for i in tr + te}
+            m0 = _fit([Xe[i] for i in tr], [y[i] for i in tr], [w[i] for i in tr])
+            sc = [_prob(m0, Xe[i]) for i in te]
             lab = [y[i] for i in te]
             wt = [w[i] for i in te]
             auc = _auc(sc, lab)
@@ -735,10 +747,16 @@ def _learn_one(name, lst, trows, weeks, near, pts, test_years, info) -> dict:
             ha = sum(wi for s_, l, wi in zip(sc, lab, wt) if s_ >= cut_)
             hit_hi = hp / ha if ha else None
             hit_base = sum(wi for l, wi in zip(lab, wt) if l) / (sum(wt) or 1)
+            season_te = [curve_tr[weeks[i]] for i in te]
+            peak = [k for k, s_ in enumerate(season_te) if s_ >= PEAK_SHARE]
+            ev = {"auc_season": _auc(season_te, lab),                       # nur Jahreszeit, ohne Wetter
+                  "auc_peak": _auc([sc[k] for k in peak], [lab[k] for k in peak]),  # nur Hauptflugzeit
+                  "n_test_pos": sum(lab)}
     m = _fit(X, y, w)
     ins = [(_prob(m, X[i]), w[i]) for i in range(len(X)) if 12 <= weeks[i] <= 42]
     m["levels"] = [_wquant([a for a, _ in ins], [b for _, b in ins], q) for q in QUANTS] if ins else [0.5, 0.7, 0.9]
     m.update(base)
+    m["eval"] = ev
     return {"kind": "model", "params": m, "auc": auc, "hit_hi": hit_hi, "hit_base": hit_base,
             "n_pos": npos, "n_obs": len(X)}
 

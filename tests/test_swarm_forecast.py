@@ -453,3 +453,76 @@ def test_subgenus_report_stored_once(sw):
         rows = await db(bot, "SELECT label FROM swarm_reports WHERE message_id=?", (str(m.id),), fetch=True)
         return n, [r["label"] for r in rows]
     assert sw.run(c) == (1, ["Lasius fuliginosus"])
+
+
+# ── Güte der Prognose ehrlich messen ──────────────────────────────────────────
+
+def _synthetic(test_years=("2024", "2025")):
+    """Lernjahre: Flüge in KW 27–29; Testjahre: Flüge erst in KW 35–37 (warme Tage)."""
+    trows, lst, near = [], [], {}
+    for y in range(2020, 2026):
+        d = date(y, 3, 1)
+        while d <= date(y, 10, 31):
+            wk = d.isocalendar()[1]
+            warm = d.toordinal() % 3 == 0
+            ds = d.isoformat()
+            trows.append({"key": "p1", "date": ds, "temp": 26 if warm else 14, "_w": 1.0})
+            fly = warm and (wk in (35, 36, 37) if str(y) in test_years else wk in (27, 28, 29))
+            if fly:
+                near[("p1", ds)] = {"Lasius"}
+                lst.append({"flight_date": ds, "country": "de", "region": "BY"})
+            d += timedelta(days=1)
+    return trows, lst, near
+
+
+@pytest.mark.filterwarnings("ignore:Mean of empty slice")
+def test_evaluation_season_curve_without_test_years():
+    trows, lst, near = _synthetic()
+    weeks = [S._week(r["date"]) for r in trows]
+    res = F._learn_one("Lasius", lst, trows, weeks, near, {"p1": {"n": 3}}, {"2024", "2025"}, {})
+    assert res["kind"] == "model"
+    ev = res["params"]["eval"]
+    te = [i for i, r in enumerate(trows) if r["date"][:4] in ("2024", "2025")]
+    lab = [1 if ("p1", trows[i]["date"]) in near else 0 for i in te]
+    assert ev["n_test_pos"] == sum(lab) >= 5
+    # Mit der Kurve aus allen Jahren sähe die Jahreszeit allein fast perfekt aus (Leck) …
+    leaked = F._season_curve([S._week(r["flight_date"]) for r in lst])
+    assert F._auc([leaked[weeks[i]] for i in te], lab) > 0.8
+    # … ohne Testjahre weiß die Saisonkurve nichts von KW 35–37
+    assert ev["auc_season"] < 0.6
+    assert ev["auc_peak"] is None                       # in der gelernten Hauptflugzeit flog im Test nichts
+    assert "eval" in res["params"] and res["params"]["curve"][36] > 0.01   # Endmodell nutzt alle Jahre
+
+
+def test_quality_table_shows_baseline_and_dash(monkeypatch):
+    import asyncio
+    import config as cfg
+    from utils import board_swarm as B
+    monkeypatch.setattr(cfg, "SWARM_FORECAST", True)
+    mods = {"Lasius niger": {"kind": "model", "n_pos": 167, "auc": 0.94, "hit_hi": 0.18, "hit_base": 0.015,
+                             "params": {"eval": {"auc_season": 0.801, "auc_peak": 0.72, "n_test_pos": 12}}},
+            "Formica": {"kind": "model", "n_pos": 678, "auc": 0.89, "hit_hi": 0.3, "hit_base": 0.03,
+                        "params": {}}}                                      # alter Lernlauf ohne Vergleichswerte
+
+    async def ret(v):
+        return v
+
+    monkeypatch.setattr(F, "pred_days", lambda bot: ret([]))
+    monkeypatch.setattr(F, "models", lambda bot: ret(mods))
+    monkeypatch.setattr(F, "previous_quality", lambda bot: ret({}))
+    monkeypatch.setattr(F, "train_pending", lambda bot: ret(0))
+    out = asyncio.run(B.forecast_ctx(None, False, {}, lambda k, **kw: f"{k}:{kw}" if kw else k))
+    q = {r["taxon"]: r for r in out["quality"]}
+    ln = q["Lasius niger"]
+    assert ln["auc_season"] == "0,80" and ln["auc_peak"] == "0,72" and ln["few"] and ln["prev"] == ""
+    assert ln["abs"] == "fc_q_abs:{'hi': '18 %', 'base': '1,5 %'}"
+    assert q["Formica"]["auc_season"] == "" and q["Formica"]["n_test"] is None and not q["Formica"]["few"]
+
+    from jinja2 import Environment
+    tpl = open("web/templates/schwarmflug.html", encoding="utf-8").read()
+    row = tpl[tpl.index("{% for q in fc.quality %}"):tpl.index("{% endfor %}</table>") + len("{% endfor %}</table>")]
+    rendered = Environment(autoescape=True).from_string(row).render(
+        fc=out, t=lambda k, **kw: {"fc_q_season": "ohne Wetter {x}", "fc_q_peak": "Flugzeit {x}",
+                                   "fc_q_test": "davon Test: {n}"}.get(k, k).format(**kw))
+    assert "ohne Wetter 0,80" in rendered and "Flugzeit 0,72" in rendered and "davon Test: 12 ⚠️" in rendered
+    assert 'title="fc_q_noprev_tip">–</span>' in rendered and "'?'" not in rendered

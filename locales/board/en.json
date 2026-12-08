@@ -1017,7 +1017,7 @@
   "fc_run": "As of {t}.",
   "fc_resting": "The forecast rests until March. Until then I learn from the reports and the weather of past years.",
   "fc_quality_h": "How good is the forecast?",
-  "fc_quality_exp": "Checked on the last two years, which were held back during learning. “Hits” = how much more often there was a report within 15 km on days with a very good chance than on average. “Discrimination” (AUC): 0.5 = chance, 1 = perfect.",
+  "fc_quality_exp": "Checked on the last two years, which were held back during learning (the season curve does not know these years either). “Hits” = how much more often there was a report within 15 km on days with a very good chance than on average, below as share of days. “Discrimination” (AUC): 0.5 = chance, 1 = perfect. Below for comparison: “without weather” = season only, “flight time” = only weeks of the main flight period. The bigger the gap to “without weather”, the more the weather adds. Reports are counted, not every actual flight.",
   "fc_q_days": "Flight days",
   "fc_q_lift": "Hits",
   "fc_q_auc": "Discrimination",
@@ -1152,5 +1152,11 @@
   "sw_names_all_q": "Confirm all {n} guessed corrections as correct?",
   "sw_names_all_ok": "✅ All guessed corrections confirmed.",
   "sw_names_none": "No corrections yet.",
-  "sw_prog_blocked": "weather service limit reached for today, continues after midnight"
+  "sw_prog_blocked": "weather service limit reached for today, continues after midnight",
+  "fc_q_abs": "{hi} instead of {base}",
+  "fc_q_season": "without weather {x}",
+  "fc_q_peak": "flight time {x}",
+  "fc_q_test": "in test: {n}",
+  "fc_q_few_tip": "Few flight days in the test years – the figures can vary a lot.",
+  "fc_q_noprev_tip": "No previous version yet: appears at the earliest 60 days after a learning run once it has been relearned."
 }

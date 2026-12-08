@@ -1017,7 +1017,7 @@
   "fc_run": "Stand: {t}.",
   "fc_resting": "Die Prognose ruht bis März. Bis dahin lerne ich aus den Meldungen und dem Wetter der vergangenen Jahre.",
   "fc_quality_h": "Wie gut ist die Prognose?",
-  "fc_quality_exp": "Nachgerechnet für die letzten zwei Jahre, die beim Lernen zurückgehalten wurden. „Treffer“ = so viel häufiger gab es an Tagen mit sehr guter Chance eine Meldung im Umkreis von 15 km als im Schnitt. „Trennschärfe“ (AUC): 0,5 = Zufall, 1 = perfekt.",
+  "fc_quality_exp": "Nachgerechnet für die letzten zwei Jahre, die beim Lernen zurückgehalten wurden (auch die Saisonkurve kennt diese Jahre nicht). „Treffer“ = so viel häufiger gab es an Tagen mit sehr guter Chance eine Meldung im Umkreis von 15 km als im Schnitt, darunter als Anteil der Tage. „Trennschärfe“ (AUC): 0,5 = Zufall, 1 = perfekt. Darunter zum Vergleich: „ohne Wetter“ = nur die Jahreszeit, „Flugzeit“ = nur Wochen der Hauptflugzeit. Je größer der Abstand zu „ohne Wetter“, desto mehr bringt das Wetter. Gezählt werden Meldungen, nicht jeder echte Flug.",
   "fc_q_days": "Flugtage",
   "fc_q_lift": "Treffer",
   "fc_q_auc": "Trennschärfe",
@@ -1152,5 +1152,11 @@
   "sw_names_all_q": "Alle {n} vermuteten Korrekturen als richtig bestätigen?",
   "sw_names_all_ok": "✅ Alle vermuteten Korrekturen bestätigt.",
   "sw_names_none": "Noch keine Korrekturen.",
-  "sw_prog_blocked": "Wetterdienst-Limit für heute erreicht, weiter ab Mitternacht"
+  "sw_prog_blocked": "Wetterdienst-Limit für heute erreicht, weiter ab Mitternacht",
+  "fc_q_abs": "{hi} statt {base}",
+  "fc_q_season": "ohne Wetter {x}",
+  "fc_q_peak": "Flugzeit {x}",
+  "fc_q_test": "davon Test: {n}",
+  "fc_q_few_tip": "Wenige Flugtage in den Testjahren – die Kennzahlen können stark schwanken.",
+  "fc_q_noprev_tip": "Noch keine Vorversion: erscheint frühestens 60 Tage nach einem Lernlauf, wenn neu gelernt wurde."
 }

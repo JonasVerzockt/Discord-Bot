@@ -28,7 +28,7 @@
 {% if fc.quality %}<details style="margin-top:8px"><summary class=muted style="cursor:pointer">📏 {{ t('fc_quality_h') }}</summary>
 <p class=muted style="font-size:12px">{{ t('fc_quality_exp') }}</p>
 <table class=swt><tr><th>{{ t('sw_col_taxon') }}</th><th>{{ t('fc_q_days') }}</th><th>{{ t('fc_q_lift') }}</th><th>{{ t('fc_q_prev') }}</th><th>{{ t('fc_q_auc') }}</th></tr>
-{% for q in fc.quality %}<tr><td><i>{{ q.taxon }}</i></td><td>{{ q.n_pos }}</td><td>{{ q.lift }}</td><td class=muted>{{ q.prev or '?' }}</td><td>{{ q.auc }}</td></tr>{% endfor %}</table>
+{% for q in fc.quality %}<tr><td><i>{{ q.taxon }}</i></td><td>{{ q.n_pos }}{% if q.n_test is not none %}<br><small class=muted{% if q.few %} title="{{ t('fc_q_few_tip') }}"{% endif %}>{{ t('fc_q_test', n=q.n_test) }}{% if q.few %} ⚠️{% endif %}</small>{% endif %}</td><td>{{ q.lift }}{% if q.abs %}<br><small class=muted>{{ q.abs }}</small>{% endif %}</td><td class=muted>{% if q.prev %}{{ q.prev }}{% else %}<span title="{{ t('fc_q_noprev_tip') }}">–</span>{% endif %}</td><td>{{ q.auc }}{% if q.auc_season %}<br><small class=muted>{{ t('fc_q_season', x=q.auc_season) }}</small>{% endif %}{% if q.auc_peak %}<br><small class=muted>{{ t('fc_q_peak', x=q.auc_peak) }}</small>{% endif %}</td></tr>{% endfor %}</table>
 <p class=muted style="font-size:12px;margin:6px 0 0">{{ t('fc_q_rules', n=fc.rules) }}{% if fc.pending %} {{ t('fc_q_pending', n=fc.pending) }}{% endif %}</p></details>{% endif %}
 </div>{% endif %}
 {% if clim.ok %}<div class=chartbox id=kalender style="margin-top:10px"><h4>🗓️ {{ t('sw_cl_h') }} <span class=info title="{{ t('sw_cl_exp') }}">ⓘ</span></h4>

@@ -365,6 +365,18 @@ def regions_select(t, lang: str) -> list[tuple[str, str]]:
     return out
 
 
+def _dec(v) -> str:
+    return f"{v:.2f}".replace(".", ",") if v is not None else ""
+
+
+def _pct(v) -> str:
+    """Anteil als Prozent; kleine Werte mit einer Nachkommastelle (0,4 % statt 0 %)."""
+    if v is None:
+        return "?"
+    p = v * 100
+    return (f"{p:.1f}" if p < 10 else f"{p:.0f}").replace(".", ",") + " %"
+
+
 async def forecast_ctx(bot, member: bool, q: dict, t) -> dict:
     """Prognose-Abschnitt: Tage, Taxa, Regionsstufen, Liste, Zellen (nur Mitglieder), Trefferquote."""
     from config import SWARM_FORECAST
@@ -388,10 +400,16 @@ async def forecast_ctx(bot, member: bool, q: dict, t) -> dict:
         if m["kind"] != "model":
             continue
         lift, pl = _lift(m), _lift(prev.get(name))
+        ev = (m.get("params") or {}).get("eval") or {}
+        n_test = ev.get("n_test_pos")
         quality.append({"taxon": name, "n_pos": m.get("n_pos") or 0,
                         "prev": t("fc_q_times", x=f"{pl:.1f}".replace(".", ",")) if pl else "",
                         "lift": t("fc_q_times", x=f"{lift:.1f}".replace(".", ",")) if lift else "?",
-                        "auc": f"{m['auc']:.2f}".replace(".", ",") if m.get("auc") is not None else "?"})
+                        "abs": t("fc_q_abs", hi=_pct(m.get("hit_hi")), base=_pct(m.get("hit_base")))
+                        if lift else "",
+                        "auc": _dec(m.get("auc")) or "?",
+                        "auc_season": _dec(ev.get("auc_season")), "auc_peak": _dec(ev.get("auc_peak")),
+                        "n_test": n_test, "few": n_test is not None and n_test < FC.FEW_TEST_POS})
     rules = sum(1 for m in mods.values() if m["kind"] == "rule")
     try:
         pending = await FC.train_pending(bot)
