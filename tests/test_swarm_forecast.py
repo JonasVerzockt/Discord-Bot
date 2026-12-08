@@ -526,3 +526,9 @@ def test_quality_table_shows_baseline_and_dash(monkeypatch):
                                    "fc_q_test": "davon Test: {n}"}.get(k, k).format(**kw))
     assert "ohne Wetter 0,80" in rendered and "Flugzeit 0,72" in rendered and "davon Test: 12 ⚠️" in rendered
     assert 'title="fc_q_noprev_tip">–</span>' in rendered and "'?'" not in rendered
+
+
+def test_small_shares_not_shown_as_zero():
+    from utils.board_swarm import _pct
+    assert [_pct(v) for v in (0.18, 0.024, 0.002, 0.0004, 0.00018, 0.00004, 0.000003, 0, None)] == [
+        "18 %", "2,4 %", "0,2 %", "0,04 %", "0,018 %", "0,004 %", "< 0,001 %", "0 %", "?"]
