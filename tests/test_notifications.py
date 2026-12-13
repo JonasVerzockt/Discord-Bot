@@ -91,6 +91,9 @@ def test_blacklist_and_ch_mode(avail):
     ids, _ = avail
     assert ids("Lasius niger", ["de", "ch"], blacklist=True) == [21]
     assert ids("Lasius niger", [], ch_mode=True, ch_shops={"2"}) == [21]
+    # leere/fehlende CH-Liste darf nicht „alle Shops“ bedeuten
+    assert ids("Lasius niger", ["de", "ch"], ch_mode=True, ch_shops=set()) == []
+    assert ids("Lasius niger", ["de", "ch"], ch_mode=True, ch_shops=None) == []
 
 
 def test_synonym_via_canonical_species(avail):

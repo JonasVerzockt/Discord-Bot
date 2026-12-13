@@ -420,7 +420,8 @@ async def forecast_ctx(bot, member: bool, q: dict, t) -> dict:
                         if lift else "",
                         "auc": _dec(m.get("auc")) or "?",
                         "auc_season": _dec(ev.get("auc_season")), "auc_peak": _dec(ev.get("auc_peak")),
-                        "n_test": n_test, "few": n_test is not None and n_test < FC.FEW_TEST_POS})
+                        "n_test": n_test, "few": n_test is not None and n_test < FC.FEW_TEST_POS,
+                        "season_only": FC.weather_ok(m) is False})
     rules = sum(1 for m in mods.values() if m["kind"] == "rule")
     try:
         pending = await FC.train_pending(bot)

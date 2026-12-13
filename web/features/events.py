@@ -20,6 +20,7 @@ web/features/events.py – Karten-Events: Termine, Wiederholungen, Zusagen (RSVP
 Aus cogs/board.py herausgelöst (5.0.0); Logik unverändert.
 """
 
+import re
 import hmac
 from urllib.parse import urlparse
 from aiohttp import web
@@ -149,6 +150,19 @@ async def h_map_event_rsvp(req):
                               "going_names": info["names"]}, headers={"Cache-Control": "no-store"})
 
 
+_RRULE_OK = re.compile(r"[A-Z0-9=;,+\-]{1,300}")     # nur RFC-5545-Zeichen, keine Zeilenumbrüche
+
+
+def _ics_uri(u) -> str:
+    """URL nur übernehmen, wenn http(s) und ohne Steuerzeichen – sonst könnten eingereichte
+    Links neue ICS-Zeilen einschleusen (CRLF) oder javascript:-Links liefern."""
+    u = (u or "").strip()
+    if not u or any(ord(c) < 32 or c in " <>\"" for c in u):
+        return ""
+    p = urlparse(u)
+    return u if p.scheme in ("http", "https") and p.netloc else ""
+
+
 def _ics_escape(s: str) -> str:
     """TEXT-Werte nach RFC 5545 §3.3.11 maskieren."""
     return ((s or "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
@@ -246,7 +260,7 @@ def _ics_build(req, rows, feed: bool = True, name: str | None = None, source: st
             if fin:
                 ev.append(f"DTEND;TZID={_ICS_TZID}:{fin.strftime(tfmt)}")
             # ohne Ende -> kein DTEND (RFC 5545: Ende = Beginn)
-        if r["rrule"]:
+        if r["rrule"] and _RRULE_OK.fullmatch(r["rrule"]):
             ev.append(f"RRULE:{r['rrule']}")
             exs = [d for d in (_naive(x.strip()) for x in (r["exdates"] or "").split(",")) if d]
             if exs:
@@ -266,11 +280,12 @@ def _ics_build(req, rows, feed: bool = True, name: str | None = None, source: st
         if r["lat"] is not None and r["lon"] is not None:
             ev.append(f"GEO:{float(r['lat']):.6f};{float(r['lon']):.6f}")
         ev.append(f"CATEGORIES:{_ics_escape(translate(lang, 'map_evtype_' + (r['type'] or 'other')))}")
-        if r["url"]:
-            ev.append(f"URL:{r['url']}")
+        url = _ics_uri(r["url"])
+        if url:
+            ev.append(f"URL:{url}")
         desc = r["description"] or ""
-        if r["url"]:
-            desc = (desc + "\n\n" if desc else "") + r["url"]
+        if url:
+            desc = (desc + "\n\n" if desc else "") + url
         if desc:
             ev.append(f"DESCRIPTION:{_ics_escape(desc)}")
         ev += ["STATUS:CONFIRMED", "TRANSP:TRANSPARENT", "END:VEVENT"]

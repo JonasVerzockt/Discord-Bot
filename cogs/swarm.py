@@ -261,6 +261,7 @@ class Swarm(commands.Cog):
         rows = await execute_db(self.bot, "SELECT DISTINCT genus, species, qualifier, label FROM swarm_reports "
                                           "WHERE taxon_check IS NULL", fetch=True) or []
         n = 0
+        before = await self._report_count()
         for r in rows:
             t = R.canon_taxa([{"genus": r["genus"], "species": r["species"], "qualifier": r["qualifier"]}])[0]
             if t["check"] == "ok":
@@ -275,6 +276,7 @@ class Swarm(commands.Cog):
         await execute_db(self.bot, "INSERT OR IGNORE INTO swarm_meta (key, value) VALUES ('canon_v1', datetime('now'))",
                          commit=True)
         logger.info("🐜 Schwarmflug: %d Meldungen mit der Artenliste abgeglichen (Namen korrigiert/unklar)", n)
+        await self._log_merged(before, "Artenliste v1")
 
     async def _recanon_v2(self):
         """Einmalig: korrigierte und unklare Arten aus dem Originaltext neu abgleichen (strengere
@@ -289,6 +291,7 @@ class Swarm(commands.Cog):
             "WHERE taxon_check IN ('fixed', 'unknown', 'unknown_ai') AND raw_label IS NOT NULL "
             "AND message_id NOT IN (SELECT message_id FROM swarm_override)", fetch=True) or []
         changed = 0
+        before = await self._report_count()
         for r in rows:
             parsed = S.parse_taxa(r["raw_label"])
             src = next((x for x in parsed if x["genus"] == r["genus"]), parsed[0] if parsed else None)
@@ -310,6 +313,19 @@ class Swarm(commands.Cog):
         await execute_db(self.bot, "INSERT OR IGNORE INTO swarm_meta (key, value) VALUES ('canon_v2', datetime('now'))",
                          commit=True)
         logger.info("🐜 Schwarmflug: Artnamen neu abgeglichen, %d Meldungen geändert", changed)
+        await self._log_merged(before, "Artenliste v2")
+
+    async def _report_count(self) -> int:
+        r = await execute_db(self.bot, "SELECT COUNT(*) AS n FROM swarm_reports", fetch=True)
+        return r[0]["n"] if r else 0
+
+    async def _log_merged(self, before: int, what: str) -> None:
+        """UPDATE OR REPLACE führt doppelte Meldungen zusammen (gleiche Nachricht + gleiche Art
+        nach der Korrektur) – das soll sichtbar sein, nicht still passieren."""
+        merged = before - await self._report_count()
+        if merged > 0:
+            logger.warning("🐜 Schwarmflug (%s): %d doppelte Meldungen zusammengeführt (Zeilen entfernt)",
+                           what, merged)
 
     async def _fix_v1(self):
         """Einmalig: alte Daten nachbessern, ein Durchgang durch den Kanalverlauf (100 Nachrichten je Abruf).
@@ -888,12 +904,15 @@ class Swarm(commands.Cog):
     # ── Wetter zur Flugzeit (Open-Meteo) ─────────────────────────────────────
     @tasks.loop(minutes=20)
     async def weather_loop(self):
-        from utils import weather
         try:
-            n = await weather.backfill(self.bot)
-            logger.info("🌦️ Wetter-Takt: %d nachgetragen", n)
-        except Exception as e:
-            logger.warning("🌦️ Wetter-Nachtrag fehlgeschlagen: %s", e, exc_info=True)
+            from utils import weather
+            try:
+                n = await weather.backfill(self.bot)
+                logger.info("🌦️ Wetter-Takt: %d nachgetragen", n)
+            except Exception as e:
+                logger.warning("🌦️ Wetter-Nachtrag fehlgeschlagen: %s", e, exc_info=True)
+        except Exception:
+            logger.error("❌ Schleife Swarm.weather_loop fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @weather_loop.before_loop
     async def _before_weather(self):
@@ -903,64 +922,67 @@ class Swarm(commands.Cog):
     # ── Prognose ─────────────────────────────────────────────────────────────
     @tasks.loop(minutes=10)
     async def forecast_loop(self):
-        from utils import forecast as FC
-        now = datetime.now(BERLIN)
-        day = now.date().isoformat()
         try:
-            logger.info("🔮 Prognose-Takt %s: frei Lernen %.0f, Wetter %.0f, Pause %.0f s", now.strftime("%H:%M"),
-                        await FC.budget_left(self.bot, "train"), await FC.budget_left(self.bot, "weather"), FC.cooling())
-        except Exception as e:
-            logger.warning("🔮 Budget nicht lesbar: %s", e, exc_info=True)
-        try:
-            if not await FC.points(self.bot) or (now.weekday() == 0 and now.hour == 4 and now.minute < 10):
-                await FC.build_points(self.bot)
-        except Exception as e:
-            logger.warning("🔮 Prognosepunkte fehlgeschlagen: %s", e, exc_info=True)
-        in_season = now.month in FC.SEASON
-        # Lernen zuerst, damit ein Fehler beim Modelltraining das Nachladen nicht blockiert
-        if not in_season or now.hour < 5 or now.hour >= 22:
+            from utils import forecast as FC
+            now = datetime.now(BERLIN)
+            day = now.date().isoformat()
             try:
-                got = await FC.train_fetch(self.bot, max_requests=60)
-                if got and await FC.train_pending(self.bot) == 0:
-                    await FC.train_models(self.bot)
+                logger.info("🔮 Prognose-Takt %s: frei Lernen %.0f, Wetter %.0f, Pause %.0f s", now.strftime("%H:%M"),
+                            await FC.budget_left(self.bot, "train"), await FC.budget_left(self.bot, "weather"), FC.cooling())
             except Exception as e:
-                logger.warning("🔮 Lerndaten fehlgeschlagen: %s", e, exc_info=True)
-        try:
-            # Ohne Modelle höchstens einmal am Tag neu rechnen (sonst läuft das schwere Training alle 10 Minuten)
-            if not await FC.models(self.bot):
-                last = await execute_db(self.bot, "SELECT value FROM swarm_meta WHERE key='models_try'", fetch=True)
-                if not last or last[0]["value"] != day:
-                    await execute_db(self.bot, "INSERT INTO swarm_meta (key, value) VALUES ('models_try', ?) "
-                                               "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (day,), commit=True)
-                    await FC.train_models(self.bot)
-            # Lerndaten-Karten einmalig nachholen, falls Modelle da sind, die Karten aber noch fehlen
-            if not await execute_db(self.bot, "SELECT 1 FROM fc_climate LIMIT 1", fetch=True) and \
-                    any(m["kind"] == "model" for m in (await FC.models(self.bot)).values()):
-                await FC.build_maps(self.bot)
-        except Exception as e:
-            logger.warning("🔮 Modelltraining fehlgeschlagen: %s", e, exc_info=True)
-        try:
-            if now.weekday() == 0 and now.hour == 3 and now.minute < 10:
-                await FC.train_models(self.bot)                   # wöchentlich mit neuen Meldungen
-            if not in_season:
-                return
-            slot = next((h for h in FC.RUN_SLOTS if h == now.hour), None)
-            if slot is not None:
-                done = await execute_db(self.bot, "SELECT 1 FROM fc_runs WHERE day=? AND slot=?", (day, slot), fetch=True)
-                if not done:
-                    await execute_db(self.bot, "INSERT OR IGNORE INTO fc_runs (day, slot) VALUES (?,?)", (day, slot),
-                                     commit=True)
-                    res = await FC.run_forecast(self.bot)
-                    logger.info("🔮 Prognose-Lauf %s Uhr: %s", slot, res)
-            if 18 <= now.hour < 21:
-                last = await execute_db(self.bot, "SELECT 1 FROM fc_runs WHERE day=? AND slot=18", (day,), fetch=True)
-                if last:
-                    tomorrow = (now.date() + timedelta(days=1)).isoformat()
-                    await self._forecast_dms(tomorrow)
-                    if SWARM_FORECAST_POST:
-                        await self._forecast_post(tomorrow)
-        except Exception as e:
-            logger.warning("🔮 Prognose fehlgeschlagen: %s", e, exc_info=True)
+                logger.warning("🔮 Budget nicht lesbar: %s", e, exc_info=True)
+            try:
+                if not await FC.points(self.bot) or (now.weekday() == 0 and now.hour == 4 and now.minute < 10):
+                    await FC.build_points(self.bot)
+            except Exception as e:
+                logger.warning("🔮 Prognosepunkte fehlgeschlagen: %s", e, exc_info=True)
+            in_season = now.month in FC.SEASON
+            # Lernen zuerst, damit ein Fehler beim Modelltraining das Nachladen nicht blockiert
+            if not in_season or now.hour < 5 or now.hour >= 22:
+                try:
+                    got = await FC.train_fetch(self.bot, max_requests=60)
+                    if got and await FC.train_pending(self.bot) == 0:
+                        await FC.train_models(self.bot)
+                except Exception as e:
+                    logger.warning("🔮 Lerndaten fehlgeschlagen: %s", e, exc_info=True)
+            try:
+                # Ohne Modelle höchstens einmal am Tag neu rechnen (sonst läuft das schwere Training alle 10 Minuten)
+                if not await FC.models(self.bot):
+                    last = await execute_db(self.bot, "SELECT value FROM swarm_meta WHERE key='models_try'", fetch=True)
+                    if not last or last[0]["value"] != day:
+                        await execute_db(self.bot, "INSERT INTO swarm_meta (key, value) VALUES ('models_try', ?) "
+                                                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (day,), commit=True)
+                        await FC.train_models(self.bot)
+                # Lerndaten-Karten einmalig nachholen, falls Modelle da sind, die Karten aber noch fehlen
+                if not await execute_db(self.bot, "SELECT 1 FROM fc_climate LIMIT 1", fetch=True) and \
+                        any(m["kind"] == "model" for m in (await FC.models(self.bot)).values()):
+                    await FC.build_maps(self.bot)
+            except Exception as e:
+                logger.warning("🔮 Modelltraining fehlgeschlagen: %s", e, exc_info=True)
+            try:
+                if now.weekday() == 0 and now.hour == 3 and now.minute < 10:
+                    await FC.train_models(self.bot)                   # wöchentlich mit neuen Meldungen
+                if not in_season:
+                    return
+                slot = next((h for h in FC.RUN_SLOTS if h == now.hour), None)
+                if slot is not None:
+                    done = await execute_db(self.bot, "SELECT 1 FROM fc_runs WHERE day=? AND slot=?", (day, slot), fetch=True)
+                    if not done:
+                        await execute_db(self.bot, "INSERT OR IGNORE INTO fc_runs (day, slot) VALUES (?,?)", (day, slot),
+                                         commit=True)
+                        res = await FC.run_forecast(self.bot)
+                        logger.info("🔮 Prognose-Lauf %s Uhr: %s", slot, res)
+                if 18 <= now.hour < 21:
+                    last = await execute_db(self.bot, "SELECT 1 FROM fc_runs WHERE day=? AND slot=18", (day,), fetch=True)
+                    if last:
+                        tomorrow = (now.date() + timedelta(days=1)).isoformat()
+                        await self._forecast_dms(tomorrow)
+                        if SWARM_FORECAST_POST:
+                            await self._forecast_post(tomorrow)
+            except Exception as e:
+                logger.warning("🔮 Prognose fehlgeschlagen: %s", e, exc_info=True)
+        except Exception:
+            logger.error("❌ Schleife Swarm.forecast_loop fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @forecast_loop.before_loop
     async def _before_fc(self):

@@ -129,7 +129,8 @@ async def _count(bot, sql: str) -> int | None:
         r = await execute_db(bot, sql, fetch=True)
         return int(r[0][0]) if r else 0
     except Exception:
-        return None        # Tabelle fehlt o. ä. → Kachel entfällt
+        logger.warning("Nutzungsstatistik: Wert nicht ermittelbar (%s)", sql[:60], exc_info=True)
+        return None        # Kachel entfällt statt falscher 0
 
 
 async def collect(bot) -> dict | None:
@@ -152,7 +153,7 @@ async def collect(bot) -> dict | None:
             if len(d) == 10 and d[2] == "." and d[5] == ".":
                 reviews[f"{d[6:10]}-{d[3:5]}"] += 1
     except Exception:
-        pass
+        logger.warning("Nutzungsstatistik: Bewertungen aus dem Sheet nicht lesbar", exc_info=True)
     codes: Counter = Counter()
     for r in await execute_db(
             bot, "SELECT substr(message_date,1,7) AS m, COUNT(DISTINCT lower(code)) AS n "

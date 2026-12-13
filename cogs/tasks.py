@@ -67,6 +67,7 @@ class TasksCog(commands.Cog, name="Tasks"):
         self.optimize_db.start()
         self.update_bot_status.start()
         self.backup_databases.start()
+        self.retention_cleanup.start()
 
     def cog_unload(self):
         self.check_availability.cancel()
@@ -76,6 +77,7 @@ class TasksCog(commands.Cog, name="Tasks"):
         self.optimize_db.cancel()
         self.update_bot_status.cancel()
         self.backup_databases.cancel()
+        self.retention_cleanup.cancel()
 
     # ── Verfügbarkeitsprüfung alle 5 Minuten ──────────────────────────────────
     @tasks.loop(minutes=5)
@@ -104,6 +106,7 @@ class TasksCog(commands.Cog, name="Tasks"):
                         excluded = {s.strip().lower() for s in row["excluded_species"].split(",")}
                     await notifications_cog.trigger_availability_check(
                         row["user_id"], row["species"], row["regions"],
+                        ch_mode=(row["regions"] == "ch"),     # /notification swiss_only speichert „ch“
                         excluded_species_list=excluded,
                     )
                 except Exception as e:
@@ -126,67 +129,70 @@ class TasksCog(commands.Cog, name="Tasks"):
           3) Preis-Tracking: Arten-Beobachtungen prüfen
         Jeder Schritt ist gekapselt (ein Fehler blockiert die folgenden nicht).
         Ergebnis je Schritt landet in ``self.pipeline_last`` fürs Status-Dashboard."""
-        steps: list[tuple[str, bool]] = []
-
-        # Schritt 1: Shop-Reload
-        ok = True
         try:
-            shop_data = await load_shop_data(self.bot)
-            rows = [
-                (sid, sd.get("name"), sd.get("country"), sd.get("url"))
-                for sid, sd in shop_data.items()
-                if sid != "_meta" and isinstance(sd, dict)
-            ]
-            await execute_many(
-                self.bot,
-                """INSERT INTO shops (id, name, country, url)
-                   VALUES (?, ?, ?, ?)
-                   ON CONFLICT(id) DO UPDATE SET
-                       name=excluded.name,
-                       country=excluded.country,
-                       url=excluded.url""",
-                rows,
-            )
-            logger.info(f"🏪 Shop-Daten neu geladen: {len(rows)} Shops")
-            try:
-                from utils.sheet import sync_warnings_from_sheet
-                await sync_warnings_from_sheet(self.bot)
-            except Exception as e:
-                logger.error(f"❌ sync_warnings error: {e}")
-        except Exception as e:
-            ok = False
-            logger.error(f"❌ Pipeline/Shop-Reload error: {e}", exc_info=True)
-        steps.append(("Shop-Reload", ok))
+            steps: list[tuple[str, bool]] = []
 
-        # Schritt 2 + 3: abhängige Prüfungen im PriceTracking-Cog (sequenziell)
-        pt = self.bot.cogs.get("PriceTracking")
-        for label, method in (("Preis-Tracking (Produkte)", "check_price_changes"),
-                              ("Preis-Tracking (Arten)", "check_species_watches")):
+            # Schritt 1: Shop-Reload
             ok = True
-            fn = getattr(pt, method, None) if pt else None
-            if fn is None:
-                ok = False
-                logger.warning("⚠️ Pipeline: %s nicht verfügbar (PriceTracking-Cog nicht geladen?)", method)
-            else:
+            try:
+                shop_data = await load_shop_data(self.bot)
+                rows = [
+                    (sid, sd.get("name"), sd.get("country"), sd.get("url"))
+                    for sid, sd in shop_data.items()
+                    if sid != "_meta" and isinstance(sd, dict)
+                ]
+                await execute_many(
+                    self.bot,
+                    """INSERT INTO shops (id, name, country, url)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET
+                           name=excluded.name,
+                           country=excluded.country,
+                           url=excluded.url""",
+                    rows,
+                )
+                logger.info(f"🏪 Shop-Daten neu geladen: {len(rows)} Shops")
                 try:
-                    await fn()
+                    from utils.sheet import sync_warnings_from_sheet
+                    await sync_warnings_from_sheet(self.bot)
                 except Exception as e:
+                    logger.error(f"❌ sync_warnings error: {e}")
+            except Exception as e:
+                ok = False
+                logger.error(f"❌ Pipeline/Shop-Reload error: {e}", exc_info=True)
+            steps.append(("Shop-Reload", ok))
+
+            # Schritt 2 + 3: abhängige Prüfungen im PriceTracking-Cog (sequenziell)
+            pt = self.bot.cogs.get("PriceTracking")
+            for label, method in (("Preis-Tracking (Produkte)", "check_price_changes"),
+                                  ("Preis-Tracking (Arten)", "check_species_watches")):
+                ok = True
+                fn = getattr(pt, method, None) if pt else None
+                if fn is None:
                     ok = False
-                    logger.error("❌ Pipeline-Schritt %s: %s", method, e, exc_info=True)
-            steps.append((label, ok))
+                    logger.warning("⚠️ Pipeline: %s nicht verfügbar (PriceTracking-Cog nicht geladen?)", method)
+                else:
+                    try:
+                        await fn()
+                    except Exception as e:
+                        ok = False
+                        logger.error("❌ Pipeline-Schritt %s: %s", method, e, exc_info=True)
+                steps.append((label, ok))
 
-        # Schritt 4: Saison-Statistik (Lagerstand je Art, für die Saison-Verfügbarkeit)
-        ok = True
-        try:
-            from utils import season
-            n = await season.record(self.bot)
-            logger.info(f"📅 Saison-Statistik: {n} Arten lagernd erfasst")
-        except Exception as e:
-            ok = False
-            logger.error(f"❌ Saison-Statistik: {e}", exc_info=True)
-        steps.append(("Saison-Statistik", ok))
+            # Schritt 4: Saison-Statistik (Lagerstand je Art, für die Saison-Verfügbarkeit)
+            ok = True
+            try:
+                from utils import season
+                n = await season.record(self.bot)
+                logger.info(f"📅 Saison-Statistik: {n} Arten lagernd erfasst")
+            except Exception as e:
+                ok = False
+                logger.error(f"❌ Saison-Statistik: {e}", exc_info=True)
+            steps.append(("Saison-Statistik", ok))
 
-        self.pipeline_last = {"at": now_berlin("%H:%M:%S"), "steps": steps}
+            self.pipeline_last = {"at": now_berlin("%H:%M:%S"), "steps": steps}
+        except Exception:
+            logger.error("❌ Schleife TasksCog.reload_shops_task fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @reload_shops_task.before_loop
     async def before_reload_shops(self):
@@ -219,6 +225,7 @@ class TasksCog(commands.Cog, name="Tasks"):
                    WHERE status='active' AND created_at < ?""",
                 (cutoff,), fetch=True,
             )
+            sent = 0
             for row in rows:
                 await execute_db(
                     self.bot,
@@ -234,12 +241,16 @@ class TasksCog(commands.Cog, name="Tasks"):
                         "notification_expired_dm", lang,
                         species=row["species"], regions=row["regions"],
                     ))
-                except Exception:
-                    pass
+                    sent += 1
+                except discord.Forbidden:
+                    logger.info("🔔 Ablauf-PN an %s: DMs gesperrt", row["user_id"])
+                except Exception as e:
+                    logger.warning("🔔 Ablauf-PN an %s (%s) fehlgeschlagen: %s",
+                                   row["user_id"], row["species"], e)
             if rows:
-                logger.info(f"🔔 {len(rows)} Benachrichtigungen als abgelaufen markiert")
+                logger.info(f"🔔 {len(rows)} Benachrichtigungen als abgelaufen markiert, {sent} PN zugestellt")
         except Exception as e:
-            logger.error(f"❌ expire_old_notifications error: {e}")
+            logger.error(f"❌ expire_old_notifications error: {e}", exc_info=True)
 
     @expire_old_notifications.before_loop
     async def before_expire(self):
@@ -250,14 +261,30 @@ class TasksCog(commands.Cog, name="Tasks"):
     @tasks.loop(time=_BACKUP_TIME)
     async def backup_databases(self):
         """Sichert alle SQLite-DBs (max. 7 Tage, nur wenn danach ≥ 2 GB frei bleiben)."""
-        from utils import backup
         try:
-            await self.bot.loop.run_in_executor(None, backup.run_backup)
-        except Exception as e:
-            logger.error(f"❌ backup_databases error: {e}")
+            from utils import backup
+            try:
+                await self.bot.loop.run_in_executor(None, backup.run_backup)
+            except Exception as e:
+                logger.error(f"❌ backup_databases error: {e}")
+        except Exception:
+            logger.error("❌ Schleife TasksCog.backup_databases fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @backup_databases.before_loop
     async def before_backup(self):
+        await self.bot.wait_until_ready()
+
+    # ── Aufbewahrungsfristen täglich 04:17 (utils/retention.py) ───────────────
+    @tasks.loop(time=dtime(hour=4, minute=17, tzinfo=BERLIN))
+    async def retention_cleanup(self):
+        try:
+            from utils.retention import run_retention
+            await run_retention(self.bot)
+        except Exception:
+            logger.error("❌ Schleife TasksCog.retention_cleanup fehlgeschlagen – nächster Lauf folgt", exc_info=True)
+
+    @retention_cleanup.before_loop
+    async def before_retention(self):
         await self.bot.wait_until_ready()
 
     # ── DB-Optimierung wöchentlich ────────────────────────────────────────────
@@ -327,7 +354,7 @@ class TasksCog(commands.Cog, name="Tasks"):
                 )
             )
         except Exception as e:
-            logger.debug(f"🔍 update_bot_status error: {e}")
+            logger.warning(f"⚠️ update_bot_status error: {e}")
 
     @update_bot_status.before_loop
     async def before_status(self):

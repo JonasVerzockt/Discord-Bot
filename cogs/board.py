@@ -87,11 +87,14 @@ class BoardCog(commands.Cog, name="Board"):
     @tasks.loop(minutes=1)
     async def incident_monitor(self):
         """Wertet minütlich die Health-Checks aus und schreibt die Vorfall-Historie fort."""
-        await _record_incidents(self.bot)
         try:
-            await _process_alerts(self.bot)
-        except Exception as e:
-            logger.warning("🔔 Alarm-Verarbeitung fehlgeschlagen: %s", e)
+            await _record_incidents(self.bot)
+            try:
+                await _process_alerts(self.bot)
+            except Exception as e:
+                logger.warning("🔔 Alarm-Verarbeitung fehlgeschlagen: %s", e)
+        except Exception:
+            logger.error("❌ Schleife BoardCog.incident_monitor fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @incident_monitor.before_loop
     async def _before_incident_monitor(self):

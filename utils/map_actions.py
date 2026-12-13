@@ -199,35 +199,36 @@ async def _submit_event(bot, user, d: dict):
         if rec:
             lat, lon = rec["lat"], rec["lon"]
     rrule = _rrule_from(d["recurring"], dt)
-    await execute_db(bot,
+    ins = await execute_db(bot,
         """INSERT INTO map_events
              (title, type, country, lat, lon, venue, plz, start_at, end_at, all_day,
               rrule, url, description, submitted_by, status)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending')""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending') RETURNING id""",
         (d["title"][:120], d["etype"], cc, lat, lon, d["location"][:160],
          (plz or "")[:12] or None, dt.strftime("%Y-%m-%dT%H:%M:%S"),
          end_dt.strftime("%Y-%m-%dT%H:%M:%S") if end_dt else None,
          0 if d["has_time"] else 1,                 # keine Uhrzeit -> ganztägig
          rrule, (d.get("url") or "")[:300] or None,
          (d.get("description") or "")[:1000] or None, str(user.id)),
-        commit=True)
-    logger.info("🗺️ event_add: '%s' von %s (pending)", d["title"][:60], user.id)
+        commit=True, fetch=True)
+    new_id = ins[0]["id"] if ins else None
+    logger.info("🗺️ event_add: #%s '%s' von %s (pending)", new_id, d["title"][:60], user.id)
 
     # Betreiber-PN bei jeder Einreichung – mit Buttons zum Freigeben/Ablehnen/Bearbeiten.
     if not BOARD_OWNER_ID:
         return
     try:
-        ev = await execute_db(bot,
-            "SELECT id FROM map_events WHERE submitted_by=? ORDER BY id DESC LIMIT 1",
-            (str(user.id),), fetch=True)
-        row = await _event_row(bot, ev[0]["id"]) if ev else None
+        # genau die eben angelegte Zeile (nicht „neueste dieser Person“ – parallele Einreichungen)
+        row = await _event_row(bot, new_id) if new_id is not None else None
         if not row:
+            logger.warning("event_add: Termin #%s für Owner-PN nicht gefunden", new_id)
             return
         owner = await bot.fetch_user(BOARD_OWNER_ID)
         olang = await get_user_lang(bot, BOARD_OWNER_ID, None)
         await owner.send(await _event_admin_text(bot, row, olang), view=_event_admin_view(row["id"]))
     except Exception as e:
-        logger.debug("event_add Owner-PN fehlgeschlagen: %s", e)
+        logger.warning("event_add: Freigabe-PN an Betreiber fehlgeschlagen (Termin #%s wartet "
+                       "trotzdem, /event_approve): %s", new_id, e)
 
 
 # ── Event-Freigabe: Admin-PN mit Buttons, Benachrichtigung der Einreichenden ─────
@@ -330,8 +331,10 @@ async def _notify_submitter(bot, row, approved: bool, reason: str | None, actor_
             if reason:
                 msg += "\n" + l10n.get("event_rejected_reason", lang, reason=reason[:500])
         await user.send(msg[:2000])
+    except discord.Forbidden:
+        logger.info("Event-Benachrichtigung an %s: DMs gesperrt", uid)
     except Exception as e:
-        logger.debug("Event-Benachrichtigung an %s fehlgeschlagen: %s", uid, e)
+        logger.warning("Event-Benachrichtigung an %s fehlgeschlagen: %s", uid, e)
 
 
 async def _announce_event(bot, row):

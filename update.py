@@ -179,9 +179,24 @@ def _clear_rejected() -> None:
         pass
 
 
+def _lock_ok() -> bool:
+    """requirements.lock vorhanden und passend zu requirements.txt? (tests/lock_check.py)"""
+    script = os.path.join(REPO_DIR, "tests", "lock_check.py")
+    if not os.path.exists(os.path.join(REPO_DIR, "requirements.lock")) or not os.path.exists(script):
+        return False
+    py = os.path.join(VENV, "bin", "python")
+    return subprocess.run([py, script], cwd=REPO_DIR, capture_output=True).returncode == 0
+
+
 def _pip_install() -> None:
     pip = os.path.join(VENV, "bin", "pip")
-    run([pip, "install", "--quiet", "-r", "requirements.txt"])
+    if _lock_ok():
+        # Mit Hash-Prüfung: jedes Paket (auch indirekte) muss exakt die geprüfte Datei sein.
+        run([pip, "install", "--quiet", "--require-hashes", "-r", "requirements.lock"])
+    else:
+        print("⚠️ requirements.lock fehlt oder passt nicht zu requirements.txt – "
+              "installiere ohne Hash-Prüfung aus requirements.txt.")
+        run([pip, "install", "--quiet", "-r", "requirements.txt"])
 
 
 def _preflight() -> tuple[bool, str]:
@@ -252,7 +267,8 @@ def main() -> int:
         _fail_notify(f"Lokale, uncommittete Änderungen in {REPO_DIR}: Deploy abgebrochen.", remote)
 
     # Merken, ob sich requirements.txt ändert (vor dem Merge).
-    req_changed = bool(git_out("diff", "--name-only", local, remote, "--", "requirements.txt"))
+    req_changed = bool(git_out("diff", "--name-only", local, remote, "--",
+                               "requirements.txt", "requirements.lock"))
 
     try:
         run(["git", "merge", "--ff-only", f"origin/{BRANCH}"])

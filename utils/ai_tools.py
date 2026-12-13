@@ -264,7 +264,7 @@ async def _art_filtered(sp: dict, lands: list, ch: bool, only: bool, link: str) 
     country = {str(sid): (sd.get("country") or "").lower() for sid, sd in shops.items()}
     ch_shops = None
     if ch:
-        rows = await execute_db(bot, "SELECT shop_id FROM ch_delivery_shops", fetch=True) or []
+        rows = await execute_db(bot, "SELECT shop_id FROM ch_delivery_shops WHERE approved=1", fetch=True) or []
         ch_shops = {str(r["shop_id"]) for r in rows} | {sid for sid, c in country.items() if c == "ch"}
     hits = await check_availability_for_species(bot, sp["name"], ["ch"] if ch else lands, ch_mode=ch,
                                                 ch_shops=ch_shops, require_stock=only)

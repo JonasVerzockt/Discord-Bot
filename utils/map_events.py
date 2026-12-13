@@ -27,6 +27,8 @@ Vorher doppelt verteilt auf cogs/map.py und cogs/board.py; seit 5.0.0 hier gebü
 """
 from datetime import datetime, timedelta, timezone
 
+import logging
+
 from utils.timez import BERLIN
 
 
@@ -34,6 +36,8 @@ try:
     from dateutil.rrule import rrulestr as _rrulestr
     from dateutil.parser import isoparse as _isoparse
 except Exception:                                   # dateutil optional -> Serien aus
+    logging.getLogger(__name__).warning(
+        "python-dateutil nicht installiert – wiederkehrende Termine werden nur einmal angezeigt")
     _rrulestr = None
     def _isoparse(s): return datetime.fromisoformat(s)
 

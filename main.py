@@ -59,7 +59,10 @@ intents.message_content  = True
 intents.members          = True
 intents.reactions        = True
 
-bot = discord.Bot(intents=intents)
+# @everyone/@here nie auslösen (auch nicht über zitierte Nutzertexte); Rollen/Personen bleiben erlaubt
+bot = discord.Bot(intents=intents,
+                  allowed_mentions=discord.AllowedMentions(everyone=False, roles=True, users=True,
+                                                           replied_user=True))
 
 
 # ── Guild-Lock-Durchsetzung ───────────────────────────────────────────────────

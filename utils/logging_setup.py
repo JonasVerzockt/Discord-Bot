@@ -29,11 +29,36 @@ Verwendung:
     logging.warning("Warnung!")
     logging.error("Fehler!")
 """
+import re
 import shutil
 import logging
 from logging.handlers import RotatingFileHandler
 from datetime import datetime
 from config import BASE_DIR, LOG_DIR
+
+
+_SECRET_QS = re.compile(r"(?i)\b(api_key|apikey|access_token|token|key)=([^&\s'\"]+)")
+
+
+def redact(text: str) -> str:
+    """API-Schlüssel in URLs (…?api_key=XYZ) für Logs unkenntlich machen."""
+    return _SECRET_QS.sub(lambda m: f"{m.group(1)}=***", text)
+
+
+class RedactSecrets(logging.Filter):
+    """Log-Filter: maskiert Schlüssel in Query-Strings (z. B. aus requests-Fehlertexten)."""
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        if "=" in msg:
+            red = redact(msg)
+            if red != msg:
+                record.msg, record.args = red, ()
+        if record.exc_info and record.exc_info[1] is not None and not record.exc_text:
+            record.exc_text = redact(logging.Formatter().formatException(record.exc_info))
+        return True
 
 
 def setup_logging(level: int = logging.INFO) -> None:
@@ -68,12 +93,14 @@ def setup_logging(level: int = logging.INFO) -> None:
         log_file, maxBytes=1024 * 1024, backupCount=5, encoding="utf-8"
     )
     fh.setFormatter(fmt)
+    fh.addFilter(RedactSecrets())
     logger.addHandler(fh)
 
     # ── Konsole ───────────────────────────────────────────────────────────────
     ch = logging.StreamHandler()
     ch.setLevel(level)
     ch.setFormatter(fmt)
+    ch.addFilter(RedactSecrets())
     logger.addHandler(ch)
 
     # discord.py-interne Logs nur auf WARNING reduzieren

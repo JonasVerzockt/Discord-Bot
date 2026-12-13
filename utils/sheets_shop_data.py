@@ -327,25 +327,37 @@ def _parse_close(rows: list[list[str]]) -> str:
 # ── Haupt-Ladefunktion ────────────────────────────────────────────────────────
 
 def load_shop_data() -> Optional[str]:
+    """Kompatibel: nur der Textblock (Cache wird NICHT verändert)."""
+    block, _names, _failed = _load()
+    return block
+
+
+def _load() -> tuple[Optional[str], set[str], list[str]]:
     """
     Lädt die konfigurierten Tabs aus dem Google Sheet und gibt einen
     formatierten Textblock zurück, der in den System-Prompt eingebettet wird.
     """
     if not cfg.SPREADSHEET_ID:
         logger.debug("🔍 [ShopData] GOOGLE_SPREADSHEET_ID nicht gesetzt – übersprungen")
-        return None
+        return None, set(), []
 
     try:
         from utils.sheet import _gc
         sh = _gc.open_by_key(cfg.SPREADSHEET_ID)
     except Exception as e:
         logger.error(f"❌ [ShopData] Google Sheets Verbindungsfehler: {e}")
-        return None
+        return None, set(), ["*"]
 
     sections: list[str] = []
     shop_names: set[str] = set()
+    failed: list[str] = []
 
-    for ws in sh.worksheets():
+    try:
+        worksheets = sh.worksheets()
+    except Exception as e:
+        logger.error(f"❌ [ShopData] Tab-Liste nicht lesbar: {e}")
+        return None, set(), ["*"]
+    for ws in worksheets:
         if ws.title not in _ALLOWED_TABS:
             logger.debug(f"🔍 [ShopData] Tab '{ws.title}' übersprungen")
             continue
@@ -353,6 +365,7 @@ def load_shop_data() -> Optional[str]:
             rows = ws.get_all_values()
         except Exception as e:
             logger.warning(f"⚠️ [ShopData] Tab '{ws.title}' Lesefehler: {e}")
+            failed.append(ws.title)
             continue
 
         if not rows or len(rows) < 2:
@@ -387,15 +400,11 @@ def load_shop_data() -> Optional[str]:
 
         except Exception as e:
             logger.warning(f"⚠️ [ShopData] Tab '{ws.title}' Parse-Fehler: {e}")
+            failed.append(ws.title)
 
     if not sections:
         logger.info("⚠️ [ShopData] Sheet geladen, aber keine Daten gefunden")
-        return None
-
-    # Shop-Namen-Cache aktualisieren (für dynamischen Keyword-Filter)
-    global _cached_shop_names
-    _cached_shop_names = frozenset(shop_names)
-    logger.debug(f"🔍 [ShopData] {len(_cached_shop_names)} Shop-Namen für Keyword-Filter geladen")
+        return None, set(), failed
 
     block = (
         "### Shop-Bewertungsdaten (AAM Community, automatisch geladen)\n\n"
@@ -405,7 +414,7 @@ def load_shop_data() -> Optional[str]:
         f"📋 [ShopData] Geladen: {len(sections)} Tab(s), {len(block)} Zeichen "
         f"(~{len(block)//3.5:.0f} Tokens)"
     )
-    return block
+    return block, shop_names, failed
 
 
 def get_cached_block() -> Optional[str]:
@@ -418,9 +427,15 @@ def refresh() -> bool:
     Lädt die Shop-Daten neu und aktualisiert den Cache.
     Returns True bei Erfolg, False bei Fehler.
     """
-    global _cached_block
-    data = load_shop_data()
-    if data is not None:
-        _cached_block = data
-        return True
-    return False
+    global _cached_block, _cached_shop_names
+    data, names, failed = _load()
+    if data is None:
+        return False
+    if failed and _cached_block is not None:
+        # Teilweise gelesen: lieber den vollständigen alten Stand behalten
+        logger.warning(f"⚠️ [ShopData] Tabs fehlgeschlagen ({', '.join(failed)}) – alter Stand bleibt")
+        return False
+    _cached_block = data
+    _cached_shop_names = frozenset(names)
+    logger.debug(f"🔍 [ShopData] {len(_cached_shop_names)} Shop-Namen für Keyword-Filter geladen")
+    return True

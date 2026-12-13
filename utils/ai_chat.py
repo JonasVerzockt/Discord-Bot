@@ -51,9 +51,11 @@ Quellen Preise:
   https://platform.claude.com/docs/en/about-claude/pricing
 """
 
+import asyncio
 import json
 import logging
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -577,12 +579,19 @@ def mark_credit_notified(credit_id: int) -> None:
         con.execute("UPDATE ai_chat_user_credit SET notified=1 WHERE id=?", (int(credit_id),))
 
 
+_COST_LOCK = threading.Lock()
+
 def add_cost(user_id: int, cost: float) -> None:
     """
     Addiert Kosten zum globalen Budget (user_id=0) und zum User-Budget.
     Wird NACH dem API-Call mit den tatsächlichen Kosten aufgerufen.
     Liegt der User dabei über seinem Tageslimit, wird der Überhang von Gutschriften abgezogen.
     """
+    with _COST_LOCK:                 # parallele Anfragen (Threads) dürfen Gutschriften nicht doppelt nutzen
+        _add_cost_locked(user_id, cost)
+
+
+def _add_cost_locked(user_id: int, cost: float) -> None:
     today = _today()
     now   = datetime.now(timezone.utc)
     used_before = get_user_cost_today(user_id) if user_id else 0.0
@@ -944,7 +953,7 @@ async def chat(
     model = model or cfg.AI_CHAT_MODEL
 
     # Vom Betreiber abgeschaltet (z. B. wenig Guthaben): keine Anfrage, keine Kosten
-    if not chat_enabled():
+    if not await asyncio.to_thread(chat_enabled):
         return {"ok": False, "answer": l10n.get("ai_chat_disabled", user_lang), "cost": 0.0,
                 "history": [], "is_error": False, "disabled": True, "model": model}
 
@@ -1045,10 +1054,10 @@ async def chat(
         estimated = input_tokens * price_in + est_output_tokens * price_out + precheck_cost
     else:
         estimated = estimate_cost(len(user_message), history_chars, num_images, model) + precheck_cost
-    budget_ok, budget_msg = check_budget(user_id, estimated, user_lang)
+    budget_ok, budget_msg = await asyncio.to_thread(check_budget, user_id, estimated, user_lang)
     if not budget_ok:
         if precheck_cost:
-            add_cost(user_id, precheck_cost)   # bereits verbrauchte Haiku-Vorklassifikation abrechnen
+            await asyncio.to_thread(add_cost, user_id, precheck_cost)   # bereits verbrauchte Haiku-Vorklassifikation abrechnen
         return {"ok": False, "answer": budget_msg, "cost": precheck_cost,
                 "history": [], "is_error": False,
                 "budget_exceeded": True, "budget_scope": budget_scope(estimated),
@@ -1103,7 +1112,7 @@ async def chat(
             ]
             last = rounds >= cfg.AI_CHAT_TOOL_ROUNDS
             if not last:
-                ok_more, _ = check_budget(user_id, round_cost + tool_cost, user_lang)
+                ok_more, _ = await asyncio.to_thread(check_budget, user_id, round_cost + tool_cost, user_lang)
                 last = not ok_more
             response = await client.messages.create(
                 model=model,
@@ -1133,7 +1142,7 @@ async def chat(
     # 8. Tatsächliche Kosten tracken (gewaehltes Modell + Haiku-Precheck falls vorhanden)
     actual_cost = calculate_cost(response.usage, model) + precheck_cost + tool_cost
     try:
-        add_cost(user_id, actual_cost)
+        await asyncio.to_thread(add_cost, user_id, actual_cost)
     except Exception as e:                      # Antwort trotzdem ausliefern, Fehler sichtbar loggen
         logger.error("[AI-Chat] Kosten $%.6f für user=%s NICHT verbucht: %s", actual_cost, user_id, e)
 

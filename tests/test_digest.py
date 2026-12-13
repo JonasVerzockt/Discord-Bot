@@ -157,3 +157,21 @@ def test_chunk_blocks_keeps_blocks_whole():
         assert len(holder) == 1 and f"Art {g}-29" in holder[0]                 # Block nie zerteilt
     huge = D._chunk_blocks(["\n".join(f"Zeile {i} " + "x" * 50 for i in range(40))], 600)
     assert len(huge) > 1 and all(len(c) <= 600 for c in huge)                  # Notfall: zeilenweise
+
+
+def test_news_kept_when_nobody_received_digest(dg, monkeypatch):
+    """Paket 9: Neuheiten erst nach dem Versand merken – scheitert der Versand an alle,
+    erscheinen sie im nächsten Digest erneut."""
+    calls = {"n": 0}
+    real_send = _User.send
+
+    async def flaky(self, embed=None, **kw):
+        calls["n"] += 1
+        if 2 <= calls["n"] <= 3 and str(self.id) == UID:          # zweite Runde: Zustellung kaputt
+            raise RuntimeError("Discord 500")
+        return await real_send(self, embed=embed, **kw)
+    monkeypatch.setattr(_User, "send", flaky)
+    first, second, third = dg([_shops(), _shops(extra_species=True, extra_shop=True),
+                               _shops(extra_species=True, extra_shop=True)])
+    assert "Camponotus ligniperda" not in second           # nicht zugestellt
+    assert "Camponotus ligniperda" in third and "NeuShop" in third

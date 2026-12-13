@@ -25,6 +25,7 @@ Slash Commands (nur Admins / Manage-Messages):
   /export   - Sheet-Rohdaten als JSON exportieren (ephemeral)
   /export user:<id> - Alle gespeicherten Daten zu einem User als JSON per DM
 """
+import asyncio
 import io
 import json
 import logging
@@ -46,6 +47,19 @@ from utils.grabber_run import format_data_status
 
 logger = logging.getLogger(__name__)
 
+
+
+class _ErrorCapture(logging.Handler):
+    """Sammelt ERROR-Logs während eines /run_jobs-Laufs (ohne sie umzuleiten)."""
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+        self.errors: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.errors.append(record.getMessage())
+        except Exception:
+            self.errors.append(str(record.msg))
 
 class AdminCog(commands.Cog, name="Admin"):
     """Verwaltungsbefehle für Bot-Admins."""
@@ -141,12 +155,24 @@ class AdminCog(commands.Cog, name="Admin"):
                 lines.append(f"⏭️ {label} – übersprungen (nicht geladen)")
                 continue
             t0 = time.monotonic()
+            # Die Schleifen fangen ihre Fehler selbst ab und loggen sie nur – deshalb
+            # Fehler-Logs während des Laufs mitschneiden, sonst stünde hier immer ✅.
+            cap = _ErrorCapture()
+            root = logging.getLogger()
+            root.addHandler(cap)
             try:
                 await loop()   # tasks.Loop einmalig ausführen (unabhängig vom Zeitplan)
-                lines.append(f"✅ {label} · {time.monotonic() - t0:.1f}s")
+                dt = time.monotonic() - t0
+                if cap.errors:
+                    lines.append(f"⚠️ {label} · {dt:.1f}s – {len(cap.errors)} Fehler im Log: "
+                                 f"{cap.errors[0][:70]}")
+                else:
+                    lines.append(f"✅ {label} · {dt:.1f}s")
             except Exception as e:
                 logger.error("run_jobs: %s (%s) fehlgeschlagen: %s", attr, cog_name, e, exc_info=True)
-                lines.append(f"❌ {label} – {str(e)[:80]}")
+                lines.append(f"❌ {label} – {type(e).__name__} (Details im Bot-Log)")
+            finally:
+                root.removeHandler(cap)
         lang = await get_user_lang(self.bot, ctx.author.id, ctx.guild_id)
         embed = discord.Embed(
             title="🔄 Hintergrund-Jobs einmalig ausgeführt",
@@ -198,8 +224,10 @@ class AdminCog(commands.Cog, name="Admin"):
     ):
         """Testet den KI-Parser ohne Sheet-Eintrag."""
         lang = await get_user_lang(self.bot, ctx.author.id, ctx.guild_id)
+        await ctx.defer(ephemeral=True)               # KI-Aufruf dauert länger als 3 s
         try:
-            parsed = parse_with_ai(text, "TEST-SHOP", datetime.now().strftime("%d.%m.%Y"))
+            parsed = await asyncio.to_thread(parse_with_ai, text, "TEST-SHOP",
+                                             datetime.now().strftime("%d.%m.%Y"))
             await ctx.respond(
                 "```json\n" + json.dumps(parsed, ensure_ascii=False, indent=2) + "\n```",
                 ephemeral=True,
@@ -475,13 +503,17 @@ class AdminCog(commands.Cog, name="Admin"):
         ]
 
         ids: set[int] = set()
+        failed: list[str] = []
         for tbl, col in sources:
             try:
                 rows = await execute_db(
                     self.bot, f"SELECT DISTINCT {col} AS uid FROM {tbl}", fetch=True
                 )
-            except Exception:
-                continue  # Tabelle (noch) nicht vorhanden
+            except Exception as e:
+                # Alle Tabellen kommen aus schema.sql – ein Fehler hier heißt: Liste unvollständig
+                logger.warning("known_users: %s.%s nicht lesbar: %s", tbl, col, e)
+                failed.append(tbl)
+                continue
             for r in rows or []:
                 v = r["uid"]
                 if v is None:
@@ -516,6 +548,8 @@ class AdminCog(commands.Cog, name="Admin"):
                 lines.append(f"`{uid}` – {unresolved}")
 
         header = l10n.get("known_users_header", lang, count=len(ids))
+        if failed:
+            header += f"\n⚠️ Unvollständig – nicht lesbar: {', '.join(failed)} (Details im Bot-Log)"
         await send_embeds(ctx, header + "\n" + "\n".join(lines),
                           ephemeral=True, color=ADMIN_COLOR)
 

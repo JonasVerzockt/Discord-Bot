@@ -322,5 +322,8 @@ def _contact_url(uid) -> str:
 
 
 def _member_csrf(uid: str) -> str:
-    """CSRF-Token für Mitglieder-Aktionen (zusätzlich zu SameSite=Lax am Login-Cookie)."""
-    return _hmac("mcsrf", str(uid))[:32]
+    """CSRF-Token für Mitglieder-Aktionen (zusätzlich zu SameSite=Lax am Login-Cookie).
+    An den Sitzungsstand gebunden: nach „überall abmelden“ (logout_before) gilt ein neues
+    Token, alte (z. B. abgefangene) Tokens sind wertlos."""
+    gen = ACC.prefs(uid).get("logout_before") or 0
+    return _hmac("mcsrf", f"{uid}:{int(gen)}")[:32]

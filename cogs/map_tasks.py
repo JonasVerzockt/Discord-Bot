@@ -32,13 +32,14 @@ import discord
 from discord.ext import commands, tasks
 
 from config import (MAP_ENABLED, MAP_GUILD_ID, MAP_REMIND_MONTHS, MAP_DELETE_MONTHS,
-                    MAP_GEODATA_AUTO, MAP_GEODATA_REFRESH_DAYS, BOARD_PUBLIC_URL)
+                    MAP_GEODATA_AUTO, MAP_GEODATA_REFRESH_DAYS, BOARD_PUBLIC_URL,
+                    MAP_JITTER_METERS)
 from utils.timez import BERLIN
 from utils.db import execute_db
 from utils.localization import l10n, get_user_lang
 from utils import geo, map_geodata
 from utils.map_views import MapConfirmView
-from utils.map_store import _delete_entry, _delete_rsvps
+from utils.map_store import _delete_entry, migrate_fuzz
 
 logger = logging.getLogger(__name__)
 
@@ -82,66 +83,73 @@ class MapTasksCog(commands.Cog, name="MapTasks"):
         if MAP_GUILD_ID and member.guild and member.guild.id != MAP_GUILD_ID:
             return
         try:
-            await _delete_entry(self.bot, member.id)
-            await _delete_rsvps(self.bot, member.id)
+            await _delete_entry(self.bot, member.id, with_rsvps=True)
         except Exception as e:
-            logger.debug("map on_member_remove delete: %s", e)
+            # Der tägliche Abgleich räumt nach, aber das muss sichtbar sein
+            logger.error("🗺️ Karteneintrag von %s nach Austritt NICHT gelöscht: %s", member.id, e)
 
     # ── Täglicher Abgleich + Jahres-Bestätigung ───────────────────────────────
     @tasks.loop(hours=24)
     async def daily_maintenance(self):
-        rows = await execute_db(self.bot,
-            "SELECT user_id, consent_at, last_confirmed_at, reminder_sent_at "
-            "FROM map_entries", fetch=True) or []
-        if not rows:
-            return
-        guild = self.bot.get_guild(MAP_GUILD_ID) if MAP_GUILD_ID else None
-        now = utc_naive()
-        remind_cut = now - timedelta(days=MAP_REMIND_MONTHS * _MONTH_DAYS)
-        delete_cut = now - timedelta(days=MAP_DELETE_MONTHS * _MONTH_DAYS)
-        pruned = reminded = expired = 0
+        try:
+            try:
+                await migrate_fuzz(self.bot, MAP_JITTER_METERS)   # einmalig, danach No-op
+            except Exception:
+                logger.error("🗺️ Umstellung Standort-Versatz fehlgeschlagen – nächster Lauf", exc_info=True)
+            rows = await execute_db(self.bot,
+                "SELECT user_id, consent_at, last_confirmed_at, reminder_sent_at "
+                "FROM map_entries", fetch=True) or []
+            if not rows:
+                return
+            guild = self.bot.get_guild(MAP_GUILD_ID) if MAP_GUILD_ID else None
+            now = utc_naive()
+            remind_cut = now - timedelta(days=MAP_REMIND_MONTHS * _MONTH_DAYS)
+            delete_cut = now - timedelta(days=MAP_DELETE_MONTHS * _MONTH_DAYS)
+            pruned = reminded = expired = 0
 
-        for r in rows:
-            uid = r["user_id"]
-            # 1) Mitgliedschaft prüfen (nur wenn Guild erreichbar und sicher kein Mitglied)
-            if guild is not None:
-                m = guild.get_member(int(uid))
-                if m is None:
-                    try:
-                        m = await guild.fetch_member(int(uid))
-                    except discord.NotFound:
-                        await _delete_entry(self.bot, uid); pruned += 1
-                        await _delete_rsvps(self.bot, uid)
-                        continue
-                    except Exception:
-                        pass  # unsicher -> diesen Zyklus überspringen
+            for r in rows:
+                uid = r["user_id"]
+                # 1) Mitgliedschaft prüfen (nur wenn Guild erreichbar und sicher kein Mitglied)
+                if guild is not None:
+                    m = guild.get_member(int(uid))
+                    if m is None:
+                        try:
+                            m = await guild.fetch_member(int(uid))
+                        except discord.NotFound:
+                            await _delete_entry(self.bot, uid, with_rsvps=True); pruned += 1
+                            continue
+                        except Exception as e:
+                            logger.info("🗺️ Mitgliedschaft von %s unklar (%s) – nächster Zyklus", uid, e)
+                            continue  # unsicher -> diesen Zyklus überspringen
 
-            # 2) Jahres-Bestätigung (voller Zweit-Zyklus)
-            lc = _parse(r["last_confirmed_at"]) or _parse(r["consent_at"]) or now
-            if lc < delete_cut:
-                try:
-                    user = await self.bot.fetch_user(int(uid))
-                    lang = await get_user_lang(self.bot, int(uid), None)
-                    await user.send(l10n.get("map_deleted_inactive_dm", lang))
-                except Exception:
-                    pass
-                await _delete_entry(self.bot, uid); expired += 1
-            elif lc < remind_cut:
-                rs = _parse(r["reminder_sent_at"])
-                if rs is None or rs < remind_cut:          # noch nicht in diesem Zyklus erinnert
+                # 2) Jahres-Bestätigung (voller Zweit-Zyklus)
+                lc = _parse(r["last_confirmed_at"]) or _parse(r["consent_at"]) or now
+                if lc < delete_cut:
                     try:
                         user = await self.bot.fetch_user(int(uid))
                         lang = await get_user_lang(self.bot, int(uid), None)
-                        await user.send(l10n.get("map_reconfirm_dm", lang), view=MapConfirmView())
-                        await execute_db(self.bot,
-                            "UPDATE map_entries SET reminder_sent_at=datetime('now') WHERE user_id=?",
-                            (uid,), commit=True)
-                        reminded += 1
-                    except Exception:
-                        pass
-        if pruned or reminded or expired:
-            logger.info("🗺️ Map-Maintenance: %d entfernt (Austritt), %d erinnert, %d gelöscht (inaktiv)",
-                        pruned, reminded, expired)
+                        await user.send(l10n.get("map_deleted_inactive_dm", lang))
+                    except Exception as e:
+                        logger.info("🗺️ Lösch-Hinweis an %s nicht zustellbar: %s", uid, e)
+                    await _delete_entry(self.bot, uid); expired += 1
+                elif lc < remind_cut:
+                    rs = _parse(r["reminder_sent_at"])
+                    if rs is None or rs < remind_cut:          # noch nicht in diesem Zyklus erinnert
+                        try:
+                            user = await self.bot.fetch_user(int(uid))
+                            lang = await get_user_lang(self.bot, int(uid), None)
+                            await user.send(l10n.get("map_reconfirm_dm", lang), view=MapConfirmView())
+                            await execute_db(self.bot,
+                                "UPDATE map_entries SET reminder_sent_at=datetime('now') WHERE user_id=?",
+                                (uid,), commit=True)
+                            reminded += 1
+                        except Exception as e:
+                            logger.info("🗺️ Bestätigungs-Erinnerung an %s nicht zustellbar: %s", uid, e)
+            if pruned or reminded or expired:
+                logger.info("🗺️ Map-Maintenance: %d entfernt (Austritt), %d erinnert, %d gelöscht (inaktiv)",
+                            pruned, reminded, expired)
+        except Exception:
+            logger.error("❌ Schleife MapTasksCog.daily_maintenance fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @daily_maintenance.before_loop
     async def _before_daily(self):
@@ -150,18 +158,21 @@ class MapTasksCog(commands.Cog, name="MapTasks"):
     # ── Event-Cleanup (vergangene Einmal-Events) ──────────────────────────────
     @tasks.loop(hours=24)
     async def event_cleanup(self):
-        cutoff = (utc_naive() - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
-        rc = await execute_db(self.bot,
-            "DELETE FROM map_events WHERE status='approved' "
-            "AND (rrule IS NULL OR rrule='') AND COALESCE(end_at, start_at) < ?",
-            (cutoff,), commit=True)
-        if rc:
-            logger.info("🗺️ Event-Cleanup: %d vergangene Einmal-Events entfernt", rc)
-        # Teilnahmen: 30 Tage nach dem Termin bzw. bei gelöschten/abgelehnten Events entfernen.
-        await execute_db(self.bot,
-            "DELETE FROM map_event_rsvp WHERE occ_date < ? OR event_id NOT IN "
-            "(SELECT id FROM map_events WHERE status='approved')",
-            (cutoff[:10],), commit=True)
+        try:
+            cutoff = (utc_naive() - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+            rc = await execute_db(self.bot,
+                "DELETE FROM map_events WHERE status='approved' "
+                "AND (rrule IS NULL OR rrule='') AND COALESCE(end_at, start_at) < ?",
+                (cutoff,), commit=True)
+            if rc:
+                logger.info("🗺️ Event-Cleanup: %d vergangene Einmal-Events entfernt", rc)
+            # Teilnahmen: 30 Tage nach dem Termin bzw. bei gelöschten/abgelehnten Events entfernen.
+            await execute_db(self.bot,
+                "DELETE FROM map_event_rsvp WHERE occ_date < ? OR event_id NOT IN "
+                "(SELECT id FROM map_events WHERE status='approved')",
+                (cutoff[:10],), commit=True)
+        except Exception:
+            logger.error("❌ Schleife MapTasksCog.event_cleanup fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @event_cleanup.before_loop
     async def _before_cleanup(self):
@@ -170,39 +181,42 @@ class MapTasksCog(commands.Cog, name="MapTasks"):
     # ── Termin-Erinnerung: am Vortag um 18 Uhr eine PN an alle mit „Ich gehe hin“ ─────
     @tasks.loop(time=dtime(hour=18, minute=0, tzinfo=BERLIN))
     async def rsvp_reminder(self):
-        tomorrow = (datetime.now(BERLIN) + timedelta(days=1)).strftime("%Y-%m-%d")
-        rows = await execute_db(self.bot,
-            "SELECT r.event_id, r.occ_date, r.user_id, e.title, e.start_at, e.all_day, e.venue, e.url "
-            "FROM map_event_rsvp r JOIN map_events e ON e.id=r.event_id "
-            "WHERE r.occ_date=? AND e.status='approved' AND NOT EXISTS (SELECT 1 FROM map_rsvp_reminded m "
-            "WHERE m.event_id=r.event_id AND m.occ_date=r.occ_date AND m.user_id=r.user_id)",
-            (tomorrow,), fetch=True) or []
-        sent = 0
-        from utils.account import rsvp_reminder_on
-        for r in rows:
-            if not rsvp_reminder_on(r["user_id"]):
-                continue            # in „Mein Konto“ abgeschaltet
-            try:
-                user = self.bot.get_user(int(r["user_id"])) or await self.bot.fetch_user(int(r["user_id"]))
-                lang = await get_user_lang(self.bot, user.id, MAP_GUILD_ID)
-                when = "" if r["all_day"] else (r["start_at"] or "")[11:16]
-                text = l10n.get("rsvp_reminder_dm", lang, title=r["title"],
-                                date=datetime.strptime(r["occ_date"], "%Y-%m-%d").strftime("%d.%m.%Y"),
-                                time=(f" {when}" if when else ""), venue=r["venue"] or "")
-                if r["url"]:
-                    text += "\n" + l10n.get("rsvp_reminder_link", lang, url=r["url"])
-                if BOARD_PUBLIC_URL:
-                    text += "\n" + l10n.get("rsvp_reminder_map", lang, url=f"{BOARD_PUBLIC_URL}/map")
-                await user.send(text)
-                sent += 1
-            except Exception as e:
-                logger.info("📅 Termin-Erinnerung an %s nicht zustellbar: %s", r["user_id"], e)
-            await execute_db(self.bot, "INSERT OR IGNORE INTO map_rsvp_reminded(event_id, occ_date, user_id) "
-                                       "VALUES (?,?,?)", (r["event_id"], r["occ_date"], r["user_id"]), commit=True)
-        if rows:
-            logger.info("📅 Termin-Erinnerungen: %d von %d verschickt", sent, len(rows))
-        await execute_db(self.bot, "DELETE FROM map_rsvp_reminded WHERE occ_date < ?",
-                         ((datetime.now(BERLIN) - timedelta(days=30)).strftime("%Y-%m-%d"),), commit=True)
+        try:
+            tomorrow = (datetime.now(BERLIN) + timedelta(days=1)).strftime("%Y-%m-%d")
+            rows = await execute_db(self.bot,
+                "SELECT r.event_id, r.occ_date, r.user_id, e.title, e.start_at, e.all_day, e.venue, e.url "
+                "FROM map_event_rsvp r JOIN map_events e ON e.id=r.event_id "
+                "WHERE r.occ_date=? AND e.status='approved' AND NOT EXISTS (SELECT 1 FROM map_rsvp_reminded m "
+                "WHERE m.event_id=r.event_id AND m.occ_date=r.occ_date AND m.user_id=r.user_id)",
+                (tomorrow,), fetch=True) or []
+            sent = 0
+            from utils.account import rsvp_reminder_on
+            for r in rows:
+                if not rsvp_reminder_on(r["user_id"]):
+                    continue            # in „Mein Konto“ abgeschaltet
+                try:
+                    user = self.bot.get_user(int(r["user_id"])) or await self.bot.fetch_user(int(r["user_id"]))
+                    lang = await get_user_lang(self.bot, user.id, MAP_GUILD_ID)
+                    when = "" if r["all_day"] else (r["start_at"] or "")[11:16]
+                    text = l10n.get("rsvp_reminder_dm", lang, title=r["title"],
+                                    date=datetime.strptime(r["occ_date"], "%Y-%m-%d").strftime("%d.%m.%Y"),
+                                    time=(f" {when}" if when else ""), venue=r["venue"] or "")
+                    if r["url"]:
+                        text += "\n" + l10n.get("rsvp_reminder_link", lang, url=r["url"])
+                    if BOARD_PUBLIC_URL:
+                        text += "\n" + l10n.get("rsvp_reminder_map", lang, url=f"{BOARD_PUBLIC_URL}/map")
+                    await user.send(text)
+                    sent += 1
+                except Exception as e:
+                    logger.info("📅 Termin-Erinnerung an %s nicht zustellbar: %s", r["user_id"], e)
+                await execute_db(self.bot, "INSERT OR IGNORE INTO map_rsvp_reminded(event_id, occ_date, user_id) "
+                                           "VALUES (?,?,?)", (r["event_id"], r["occ_date"], r["user_id"]), commit=True)
+            if rows:
+                logger.info("📅 Termin-Erinnerungen: %d von %d verschickt", sent, len(rows))
+            await execute_db(self.bot, "DELETE FROM map_rsvp_reminded WHERE occ_date < ?",
+                             ((datetime.now(BERLIN) - timedelta(days=30)).strftime("%Y-%m-%d"),), commit=True)
+        except Exception:
+            logger.error("❌ Schleife MapTasksCog.rsvp_reminder fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @rsvp_reminder.before_loop
     async def _before_rsvp_reminder(self):
@@ -211,11 +225,14 @@ class MapTasksCog(commands.Cog, name="MapTasks"):
     # ── Geodaten selbst bereitstellen & aktuell halten ────────────────────────
     @tasks.loop(hours=720)   # Intervall wird in __init__ aus MAP_GEODATA_REFRESH_DAYS gesetzt
     async def geodata_refresh(self):
-        if await self._geodata_once():
-            return
-        # Fehler: nicht erst nach MAP_GEODATA_REFRESH_DAYS erneut, sondern einmal nach ein paar Stunden
-        if not getattr(self, "_geodata_retry", None) or self._geodata_retry.done():
-            self._geodata_retry = asyncio.get_running_loop().create_task(self._geodata_retry_later())
+        try:
+            if await self._geodata_once():
+                return
+            # Fehler: nicht erst nach MAP_GEODATA_REFRESH_DAYS erneut, sondern einmal nach ein paar Stunden
+            if not getattr(self, "_geodata_retry", None) or self._geodata_retry.done():
+                self._geodata_retry = asyncio.get_running_loop().create_task(self._geodata_retry_later())
+        except Exception:
+            logger.error("❌ Schleife MapTasksCog.geodata_refresh fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     async def _geodata_retry_later(self):
         await asyncio.sleep(_GEODATA_RETRY_S)

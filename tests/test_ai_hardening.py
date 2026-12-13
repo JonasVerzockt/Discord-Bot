@@ -279,7 +279,8 @@ def test_gdpr_export_and_delete_credits(db):
         AC.grant_credit(UID, 2.0, note="Danke", by="111")
         AC.grant_credit(OTHER, 1.0, by="111")
         data = await account.export_user(bot, UID)
-        n = await account.delete_area(bot, UID, "ai")
+        n, failed = await account.delete_area(bot, UID, "ai")
+        assert failed == []
         return data, n
     data, n = asyncio.run(go())
     assert [c["amount_usd"] for c in data["ai_credits"]] == [2.0] and data["ai_credits"][0]["note"] == "Danke"

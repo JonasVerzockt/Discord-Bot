@@ -1,0 +1,4 @@
+# /etc/sudoers.d/aam-bot-restart – nur GENAU dieser eine Befehl, als root, ohne Passwort.
+# Vor dem Kopieren prüfen: sudo visudo -c -f deploy/sudoers.d/aam-bot-restart
+# (siehe README „Dienst härten“). Dateirechte: 0440, Besitzer root.
+aam ALL=(root) NOPASSWD: /usr/bin/systemctl restart aam-bot

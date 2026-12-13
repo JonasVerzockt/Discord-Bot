@@ -64,6 +64,10 @@ logger = logging.getLogger(__name__)
 
 # ── Hilfsfunktion für Budget-Fortschrittsbalken ──────────────────────────────
 
+_MAX_TEXT_TOTAL  = 30_000        # Bytes Textanhänge je Nachricht (einzeln max. 10 KB)
+_MAX_IMAGES      = 4             # Bilder je Nachricht
+_MAX_IMAGE_BYTES = 8_000_000     # Bilder je Nachricht zusammen (einzeln max. 4 MB)
+
 def _bar(pct: float, width: int = 10) -> str:
     """Erzeugt einen einfachen Textfortschrittsbalken."""
     filled = round(min(100.0, max(0.0, pct)) / 100 * width)
@@ -285,7 +289,7 @@ class AiChatCog(commands.Cog):
         """Schickt je verbrauchter Gutschrift einmal eine PN (auch bei gesperrten DMs als erledigt markiert)."""
         from utils.ai_chat import credits_used_up_unnotified, mark_credit_notified
         sent = 0
-        for c in credits_used_up_unnotified():
+        for c in await asyncio.to_thread(credits_used_up_unnotified):
             try:
                 user = self.bot.get_user(int(c["user_id"])) or await self.bot.fetch_user(int(c["user_id"]))
                 lang = await get_user_lang(self.bot, c["user_id"], None)
@@ -297,7 +301,7 @@ class AiChatCog(commands.Cog):
                 logger.warning("🤖 [AI-Chat] Gutschrift-PN an %s fehlgeschlagen, neuer Versuch: %s",
                                c["user_id"], e)
                 continue
-            mark_credit_notified(c["id"])
+            await asyncio.to_thread(mark_credit_notified, c["id"])
         return sent
 
     @credit_notice_loop.before_loop
@@ -308,9 +312,12 @@ class AiChatCog(commands.Cog):
 
     @tasks.loop(hours=6)
     async def cleanup_loop(self) -> None:
-        deleted = cleanup_expired_conversations()
-        if deleted:
-            logger.info(f"🤖 [AI-Chat] Cleanup: {deleted} abgelaufene Konversationen gelöscht")
+        try:
+            deleted = await asyncio.to_thread(cleanup_expired_conversations)
+            if deleted:
+                logger.info(f"🤖 [AI-Chat] Cleanup: {deleted} abgelaufene Konversationen gelöscht")
+        except Exception:
+            logger.error("❌ [AI-Chat] Cleanup fehlgeschlagen", exc_info=True)
 
     @cleanup_loop.before_loop
     async def _before_cleanup(self) -> None:
@@ -321,11 +328,19 @@ class AiChatCog(commands.Cog):
 
     @tasks.loop(hours=6)
     async def shop_data_loop(self) -> None:
-        ok = refresh_shop_data()
-        if ok:
-            logger.info("🤖 [AI-Chat] Shop-Daten aus Google Sheets aktualisiert")
-        else:
-            logger.debug("🔍 [AI-Chat] Shop-Daten nicht aktualisiert (nicht konfiguriert oder Fehler)")
+        try:
+            try:
+                # gspread ist synchron → im Thread, mit Obergrenze, damit der Bot nie hängt
+                ok = await asyncio.wait_for(asyncio.to_thread(refresh_shop_data), timeout=120)
+            except Exception:
+                logger.error("❌ [AI-Chat] Shop-Daten-Abruf fehlgeschlagen", exc_info=True)
+                return
+            if ok:
+                logger.info("🤖 [AI-Chat] Shop-Daten aus Google Sheets aktualisiert")
+            else:
+                logger.debug("🔍 [AI-Chat] Shop-Daten nicht aktualisiert (nicht konfiguriert oder Fehler)")
+        except Exception:
+            logger.error("❌ Schleife AiChatCog.shop_data_loop fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @shop_data_loop.before_loop
     async def _before_shop_data(self) -> None:
@@ -349,7 +364,7 @@ class AiChatCog(commands.Cog):
             text = text.replace(fmt, "")
         return text.strip()
 
-    def _get_prev_bot_msg_id(self, message: discord.Message) -> int | None:
+    async def _get_prev_bot_msg_id(self, message: discord.Message) -> int | None:
         """
         Gibt die Message-ID der vorherigen Bot-AI-Antwort zurück,
         auf die geantwortet wird – aber NUR wenn dafür gespeicherte
@@ -362,7 +377,7 @@ class AiChatCog(commands.Cog):
         ref_id = message.reference.message_id
         # Nur wenn wir tatsächlich AI-Chat-Historie für diese ID haben – und sie dieser
         # Person gehört (Antwort auf fremde KI-Antwort = neues Gespräch, kein fremder Verlauf)
-        if load_conversation(ref_id, message.author.id) is not None:
+        if await asyncio.to_thread(load_conversation, ref_id, message.author.id) is not None:
             return ref_id
         return None
 
@@ -421,6 +436,16 @@ class AiChatCog(commands.Cog):
         }
         video_exts = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".flv", ".wmv"}
         images: list[tuple[bytes, str]] = []
+
+        # Gesamtgrenzen über alle Anhänge (einzeln erlaubt, aber 10× pro Nachricht wäre teuer)
+        text_total = sum(a.size for a in message.attachments
+                         if "." in a.filename and "." + a.filename.rsplit(".", 1)[-1].lower() in text_exts)
+        img_list = [a for a in message.attachments
+                    if "." in a.filename and "." + a.filename.rsplit(".", 1)[-1].lower() in image_exts]
+        if (text_total > _MAX_TEXT_TOTAL or len(img_list) > _MAX_IMAGES
+                or sum(a.size for a in img_list) > _MAX_IMAGE_BYTES):
+            await message.reply(l10n.get("ai_attach_total_too_large", lang))
+            return
 
         for attachment in message.attachments:
             ext = ("." + attachment.filename.rsplit(".", 1)[-1].lower()) if "." in attachment.filename else ""
@@ -484,21 +509,21 @@ class AiChatCog(commands.Cog):
             return
 
         # Vorherige Bot-Antwort-ID (für Konversations-Fortsetzung)
-        prev_id = self._get_prev_bot_msg_id(message)
+        prev_id = await self._get_prev_bot_msg_id(message)
 
         # ── Modell bestimmen ────────────────────────────────────────────────
         if prev_id:
             # Fortsetzung (Reply): dasselbe Modell wie die Ursprungsantwort.
             model = (
-                load_conversation_model(prev_id)
-                or get_user_model(message.author.id)
+                await asyncio.to_thread(load_conversation_model, prev_id)
+                or await asyncio.to_thread(get_user_model, message.author.id)
                 or cfg.AI_CHAT_MODEL
             )
         else:
             # Neue Anfrage: löschendes Dropdown zeigen. Vorauswahl = zuletzt
             # gewaehltes Modell des Users, sonst .env-Standard. Nach 60 s ohne
             # Auswahl läuft es automatisch mit der Vorauswahl.
-            preselect = get_user_model(message.author.id) or cfg.AI_CHAT_MODEL
+            preselect = await asyncio.to_thread(get_user_model, message.author.id) or cfg.AI_CHAT_MODEL
             # Alte gespeicherte Wahl (z. B. claude-opus-4-8) auf das aktuelle
             # Modell derselben Familie abbilden (z. B. claude-opus-5-5).
             if preselect not in _AI_MODELS_BY_ID:
@@ -513,7 +538,7 @@ class AiChatCog(commands.Cog):
             await view.wait()
             model = view.chosen or preselect
             try:
-                set_user_model(message.author.id, model)   # Wahl merken
+                await asyncio.to_thread(set_user_model, message.author.id, model)   # Wahl merken
             except Exception:
                 pass
             try:
@@ -574,7 +599,8 @@ class AiChatCog(commands.Cog):
 
         # Konversations-Historie speichern (nur bei Erfolg und bekannter Msg-ID)
         if result["ok"] and sent_msg and result["history"]:
-            save_conversation(
+            await asyncio.to_thread(
+                save_conversation,
                 bot_message_id=sent_msg.id,
                 user_id=message.author.id,
                 channel_id=message.channel.id,
@@ -593,7 +619,7 @@ class AiChatCog(commands.Cog):
     async def ai_status(self, ctx: discord.ApplicationContext) -> None:
         """Zeigt globales und persoenliches Tagesbudget (nur für dich sichtbar)."""
         lang = await get_user_lang(self.bot, ctx.author.id, ctx.guild_id)
-        s = get_budget_status(ctx.author.id)
+        s = await asyncio.to_thread(get_budget_status, ctx.author.id)
 
         worst = max(s["global_pct"], s["user_pct"], s["month_pct"], s["year_pct"])
         if worst >= 90:

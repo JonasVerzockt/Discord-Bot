@@ -524,3 +524,24 @@ def test_old_retry_entries_dropped(oa):
         return await execute_db(bot, "SELECT COUNT(*) AS n FROM quiet_offer_queue", fetch=True)
     rows = oa.run(c)
     assert rows[0]["n"] == 0 and _user(oa).dms == []
+
+
+def test_poison_message_skipped_after_three_tries(oa, monkeypatch):
+    async def c(cog, bot):
+        await _start(cog, oa.ch)
+        await _kw(bot, "Lasius niger")
+        before = await cog._get_cursor()
+        bad = FakeMsg("Biete Lasius niger 20€")
+        oa.ch.add(bad)
+
+        async def broken(m, by_kw, distinct):
+            raise RuntimeError("kaputt")
+        monkeypatch.setattr(cog, "_process_hits", broken)
+        seen = []
+        for _ in range(3):
+            await cog.scan_offers()
+            seen.append(await cog._get_cursor())
+        return before, seen, bad.id
+    before, seen, bad_id = oa.run(c)
+    assert seen[0] == seen[1] == before                                          # 2× erneut versucht
+    assert int(seen[2]) == bad_id                                                # 3. Fehlschlag → übersprungen

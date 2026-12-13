@@ -746,6 +746,7 @@
   "konto_m_inat_code": "Code erstellt. Trag ihn in deine iNat-Bio ein und prüfe dann.",
   "konto_m_inat_unlinked": "iNaturalist-Verknüpfung gelöst.",
   "konto_m_area_deleted": "Daten gelöscht.",
+  "konto_m_delete_partial": "Ein Teil deiner Daten konnte gerade nicht gelöscht werden. Der Bot versucht es automatisch erneut, du musst nichts tun.",
   "konto_m_logout": "Du bist jetzt auf allen Geräten abgemeldet.",
   "intro_skip": "Klicken oder Esc zum Überspringen",
   "konto_intros": "Kurze Intros zu Anlässen beim Öffnen des Boards (Feiertage, Jahrestage, neue Erfolge)",
@@ -1156,6 +1157,8 @@
   "fc_q_abs": "{hi} statt {base}",
   "fc_q_season": "ohne Wetter {x}",
   "fc_q_peak": "Flugzeit {x}",
+  "fc_q_season_only": "nur Saison",
+  "fc_q_season_only_tip": "Das Wetter verbessert die Prognose für diese Art kaum (Abstand zu „ohne Wetter“ unter 0,02 oder Trennschärfe in der Flugzeit unter 0,65). Sie bekommt deshalb höchstens „gut“, nie „sehr gut“.",
   "fc_q_test": "davon Test: {n}",
   "fc_q_few_tip": "Wenige Flugtage in den Testjahren – die Kennzahlen können stark schwanken.",
   "fc_q_noprev_tip": "Noch keine Vorversion: erscheint frühestens 60 Tage nach einem Lernlauf, wenn neu gelernt wurde."

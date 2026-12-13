@@ -36,15 +36,15 @@
 {% elif login_url %}<div class=flash>✨ {{ t('yr_me_login') }} <a href="{{ login_url }}">{{ t('dir_login_btn') }}</a></div>{% endif %}
 {% if me or login_url %}<h3>👥 {{ t('yr_community_h') }}</h3>{% endif %}
 <div class=kpigrid>
- <div class=kpi><div class=v>{{ d.reviews.count }}</div><div class=l>{{ t('yr_k_reviews') }}</div></div>
+ {% if d.reviews.count is not none %}<div class=kpi><div class=v>{{ d.reviews.count }}</div><div class=l>{{ t('yr_k_reviews') }}</div></div>{% endif %}
  {% if d.reviews.avg is not none %}<div class=kpi><div class=v>⭐ {{ '%.2f'|format(d.reviews.avg) }}</div><div class=l>{{ t('yr_k_avg') }}</div></div>{% endif %}
- <div class=kpi><div class=v>{{ d.new_species }}</div><div class=l>{{ t('yr_k_species') }}</div></div>
- <div class=kpi><div class=v>{{ d.new_shops|length }}</div><div class=l>{{ t('yr_k_shops') }}</div></div>
- <div class=kpi><div class=v>{{ d.codes }}</div><div class=l>{{ t('yr_k_codes') }}</div></div>
- <div class=kpi><div class=v>{{ m(d.keepers) }}</div><div class=l>{{ t('yr_k_keepers') }}</div></div>
- <div class=kpi><div class=v>{{ d.events }}</div><div class=l>{{ t('yr_k_events') }}</div></div>
- <div class=kpi><div class=v>{{ m(d.achievements) }}</div><div class=l>{{ t('yr_k_ach') }}</div></div>
- <div class=kpi><div class=v>{{ m(d.commands) }}</div><div class=l>{{ t('yr_k_cmds') }}</div></div>
+ {% if d.new_species is not none %}<div class=kpi><div class=v>{{ d.new_species }}</div><div class=l>{{ t('yr_k_species') }}</div></div>{% endif %}
+ {% if d.new_shops is not none %}<div class=kpi><div class=v>{{ d.new_shops|length }}</div><div class=l>{{ t('yr_k_shops') }}</div></div>{% endif %}
+ {% if d.codes is not none %}<div class=kpi><div class=v>{{ d.codes }}</div><div class=l>{{ t('yr_k_codes') }}</div></div>{% endif %}
+ {% if d.keepers is not none %}<div class=kpi><div class=v>{{ m(d.keepers) }}</div><div class=l>{{ t('yr_k_keepers') }}</div></div>{% endif %}
+ {% if d.events is not none %}<div class=kpi><div class=v>{{ d.events }}</div><div class=l>{{ t('yr_k_events') }}</div></div>{% endif %}
+ {% if d.achievements is not none %}<div class=kpi><div class=v>{{ m(d.achievements) }}</div><div class=l>{{ t('yr_k_ach') }}</div></div>{% endif %}
+ {% if d.commands is not none %}<div class=kpi><div class=v>{{ m(d.commands) }}</div><div class=l>{{ t('yr_k_cmds') }}</div></div>{% endif %}
  {% if d.inat and d.inat.obs %}<div class=kpi><div class=v>{{ d.inat.obs }}</div><div class=l>🔬 {{ t('yr_k_inat_obs') }}</div></div>
  <div class=kpi><div class=v>{{ d.inat.species }}</div><div class=l>🔬 {{ t('yr_k_inat_species') }}</div></div>{% endif %}
 </div>

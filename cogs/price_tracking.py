@@ -658,7 +658,10 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
     @tasks.loop(time=_REMOVED_DIGEST_TIME)
     async def flush_removed_variants(self):
         """Verschickt einmal täglich (feste Zeit) die gesammelten entfallenen Varianten."""
-        await self._flush_removed()
+        try:
+            await self._flush_removed()
+        except Exception:
+            logger.error("❌ Schleife PriceTrackingCog.flush_removed_variants fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     async def _flush_removed(self, overdue_only: bool = False):
         """Sammel-PN je Person. Wer gerade Ruhezeit hat, wird übersprungen; das holt der

@@ -49,7 +49,7 @@ Gültigkeit (Zustand eines Codes):
 import re
 import asyncio
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import discord
 from discord.ext import commands
@@ -193,6 +193,8 @@ def _state(row, today: str, cutoff: str) -> str:
     return "valid"
 
 
+_MAX_PARSE_TRIES = 3   # KI-Fehler: so oft erneut versuchen, dann Nachricht überspringen
+
 class DiscountCodesCog(commands.Cog, name="DiscountCodes"):
 
     def __init__(self, bot: discord.Bot):
@@ -203,6 +205,8 @@ class DiscountCodesCog(commands.Cog, name="DiscountCodes"):
         # zusammenführen (gleiche Wartezeit wie beim Review-Bot, ACCUMULATION_DELAY).
         self._acc_buffer: dict[int, list[discord.Message]] = {}
         self._acc_tasks:  dict[int, asyncio.Task]          = {}
+        # KI-Fehlversuche je Anker-Nachricht: erst nach _MAX_PARSE_TRIES als gescannt markieren
+        self._parse_fails: dict[str, int] = {}
 
     # ── Verarbeitung ───────────────────────────────────────────────────────────
     async def _is_scanned(self, message_id: str) -> bool:
@@ -320,8 +324,18 @@ class DiscountCodesCog(commands.Cog, name="DiscountCodes"):
                     getattr(anchor.author, "display_name", "")) if x)
                 codes = await asyncio.to_thread(parse_codes, content, date_str, images, author_label)
             except Exception as e:
-                logger.error(f"❌ Haiku-Parse-Fehler (msg {mid}): {e}")
+                tries = self._parse_fails.get(mid, 0) + 1
+                self._parse_fails[mid] = tries
+                if tries < _MAX_PARSE_TRIES:
+                    # nicht als gescannt markieren → nächster Backfill/Neustart versucht es erneut
+                    logger.warning("⚠️ Haiku-Parse-Fehler (msg %s, Versuch %d/%d): %s",
+                                   mid, tries, _MAX_PARSE_TRIES, e)
+                    return 0, api_called
+                logger.error("❌ Haiku-Parse-Fehler (msg %s) nach %d Versuchen – übersprungen: %s",
+                             mid, tries, e)
                 codes = []
+            else:
+                self._parse_fails.pop(mid, None)
 
             for c in codes:
                 # Plausibilitätsfilter: echte Rabattcodes sind kurze Tokens ohne
@@ -370,7 +384,10 @@ class DiscountCodesCog(commands.Cog, name="DiscountCodes"):
 
         checked = found = 0
         async with self._lock:
-            async for msg in channel.history(limit=None, oldest_first=True):
+            # Nur innerhalb der Aufbewahrungsfrist von discount_scanned (365 Tage) nachlesen –
+            # ältere Nachrichten wurden längst verarbeitet und würden sonst erneut an die KI gehen.
+            since = datetime.now(timezone.utc) - timedelta(days=360)
+            async for msg in channel.history(limit=None, oldest_first=True, after=since):
                 if msg.author.bot or str(msg.id) in scanned:
                     continue
                 # Backfill verarbeitet historische Nachrichten einzeln – keine

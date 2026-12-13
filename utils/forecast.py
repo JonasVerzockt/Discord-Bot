@@ -828,12 +828,28 @@ def _rule_p(par: dict, f: dict, season: float) -> float:
     return season * fit_t * dry
 
 
+WEATHER_MIN_GAIN = 0.02     # Modell muss „nur Jahreszeit“ um so viel AUC schlagen …
+PEAK_MIN_AUC = 0.65         # … und innerhalb der Hauptflugzeit mindestens so gut trennen
+
+
+def weather_ok(mod: dict) -> bool | None:
+    """Bringt das Wetter bei diesem Modell nachweislich etwas (Güteprüfung)?
+    None = Vergleichswerte fehlen (älteres Modell) → keine Einschränkung."""
+    ev = (mod.get("params") or {}).get("eval") or {}
+    auc, s_, pk = mod.get("auc"), ev.get("auc_season"), ev.get("auc_peak")
+    if auc is None or s_ is None or pk is None:
+        return None
+    return auc - s_ >= WEATHER_MIN_GAIN - 1e-9 and pk >= PEAK_MIN_AUC - 1e-9   # Rundung
+
+
 def score(mod: dict, f: dict, week: int, act: int) -> tuple[float, int]:
     par = mod["params"]
     season = par["curve"][week]
     if mod["kind"] == "model":
         p = _prob(par, _vec(f, season, act))
         lv = sum(1 for c in par["levels"] if p >= c)
+        if lv > 2 and weather_ok(mod) is False:
+            lv = 2          # „nur Saison“: ohne Wetter-Nutzen kein „sehr gut“ (kein Kanal-Post)
     else:
         # Regel ohne Trefferprüfung: höchstens „gut“, nie „sehr gut“ (Kanal-Post nur mit Modell)
         p = _rule_p(par, f, season)

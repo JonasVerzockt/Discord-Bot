@@ -37,6 +37,8 @@ logger = logging.getLogger(__name__)
 
 _RATES: dict[str, float] = {}   # {ISO-Code → Faktor X→EUR, z.B. "CAD": 0.681}
 _LAST_FETCH: datetime | None = None
+_LAST_FAIL: datetime | None = None          # letzter komplett gescheiterter Abruf
+_FAIL_BACKOFF    = timedelta(minutes=10)    # danach nicht bei jedem Aufruf erneut 20 s warten
 _CACHE_TTL       = timedelta(hours=6)
 # Verhindert doppelte/parallele Abrufe beim Start (mehrere Cogs rufen ensure_rates
 # quasi gleichzeitig auf, bevor _LAST_FETCH gesetzt ist -> sonst mehrfaches Laden).
@@ -52,7 +54,10 @@ _FAWAZ_URLS = (
 
 
 def _needs_refresh() -> bool:
-    return _LAST_FETCH is None or datetime.now(timezone.utc) - _LAST_FETCH > _CACHE_TTL
+    now = datetime.now(timezone.utc)
+    if _LAST_FAIL is not None and now - _LAST_FAIL < _FAIL_BACKOFF:
+        return False
+    return _LAST_FETCH is None or now - _LAST_FETCH > _CACHE_TTL
 
 
 async def ensure_rates() -> None:
@@ -106,7 +111,7 @@ def _fetch_rates_sync() -> None:
     Vorrang. Fällt eine Quelle aus, wird die andere genutzt; fallen beide aus,
     bleiben die zuletzt geladenen Kurse unverändert aktiv.
     """
-    global _RATES, _LAST_FETCH
+    global _RATES, _LAST_FETCH, _LAST_FAIL
     merged: dict[str, float] = {}
 
     try:
@@ -123,9 +128,12 @@ def _fetch_rates_sync() -> None:
         merged["EUR"] = 1.0
         _RATES = merged
         _LAST_FETCH = datetime.now(timezone.utc)
+        _LAST_FAIL = None
         logger.info("💶 Währungskurse geladen: %d Währungen (EZB + Fallback)", len(_RATES))
     else:
-        logger.warning("⚠️ Keine Kursquelle erreichbar – bestehende Kurse bleiben aktiv.")
+        _LAST_FAIL = datetime.now(timezone.utc)
+        logger.warning("⚠️ Keine Kursquelle erreichbar – bestehende Kurse bleiben aktiv "
+                       "(neuer Versuch frühestens in %d min).", _FAIL_BACKOFF.seconds // 60)
 
 
 def to_eur(amount: float, currency: str) -> float | None:

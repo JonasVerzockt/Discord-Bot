@@ -205,7 +205,8 @@ def _admin_csrf() -> str:
 
 
 def _member_csrf(uid: str) -> str:
-    return _sig("mcsrf", str(uid))[:32]
+    # ab 5.3.11 an den Sitzungsstand gebunden (logout_before; Testmitglied: 0)
+    return _sig("mcsrf", f"{uid}:0")[:32]
 
 
 def _cookies(role: str) -> dict:

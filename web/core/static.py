@@ -89,7 +89,7 @@ class _DebugAccessLogger(AbstractAccessLogger):
     def log(self, request, response, time):
         self.logger.debug(
             '%s "%s %s" %s %s "%s"',
-            getattr(request, "remote", "-"), request.method, request.path_qs,
+            getattr(request, "remote", "-"), request.method, request.path,   # ohne Query (Tokens/Codes)
             response.status, response.body_length,
             request.headers.get("User-Agent", "-"),
         )

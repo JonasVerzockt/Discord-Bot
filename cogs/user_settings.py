@@ -179,7 +179,7 @@ class UserSettingsCog(commands.Cog, name="UserSettings"):
             if cl == "ch":
                 ch_rows = await execute_db(
                     self.bot,
-                    "SELECT shop_id FROM ch_delivery_shops",
+                    "SELECT shop_id FROM ch_delivery_shops WHERE approved=1",
                     fetch=True,
                 )
                 manual_ids = {str(r["shop_id"]) for r in ch_rows}

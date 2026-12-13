@@ -1,6 +1,6 @@
 # AAM Discord Bot
 
-**Aktuelle Version:** `5.3.10` · Lizenz: AGPL-3.0-or-later
+**Aktuelle Version:** `5.3.11` · Lizenz: AGPL-3.0-or-later
 
 > ### 💖 Projekt unterstützen
 > Der Bot und der Server, auf dem er läuft, werden **privat finanziert**. Wenn dir das Projekt gefällt und du die **Serverkosten** und Weiterentwicklung unterstützen möchtest, freue ich mich sehr über eine kleine Spende:
@@ -326,7 +326,7 @@ DISCOUNT_CHANNEL_ID=123456789012345678
 # MAP_ENABLED=false
 # Guild-ID für Mitgliedschaftsprüfung (Login) + Auto-Löschung bei Austritt:
 # MAP_GUILD_ID=123456789012345678
-# fester Pin-Versatz (±, aus user_id geseedet)
+# fester Pin-Versatz (±, je Person fest, mit geheimem Schlüssel data/geo_fuzz.key)
 # MAP_JITTER_METERS=3000
 # max. Zoom (Stadt/Umland, keine Straßenebene)
 # MAP_MAX_ZOOM=10
@@ -439,6 +439,66 @@ aam ALL=(root) NOPASSWD: /usr/bin/systemctl restart aam-bot
 Nach jeder Änderung an einer `.service`- oder `.timer`-Datei einmal `sudo systemctl daemon-reload` ausführen. **Wichtig:** Der Auto-Deploy (`git pull`) aktualisiert die Unit-Vorlagen nur im Projektordner – die aktiv geladenen Kopien in `/etc/systemd/system/` müssen bei Änderungen erneut per `sudo cp … /etc/systemd/system/` + `daemon-reload` übernommen werden. Logs: `journalctl -u aam-bot -f` (Bot) bzw. `journalctl -u aam-bot-update -n 20` (letzter Deploy).
 
 > Hinweis: Der Auto-Deploy zieht aus `main`; die Entwicklung läuft auf `beta` und wird erst durch Merge nach `main` produktiv ausgerollt.
+
+### Dienst härten (optional, empfohlen)
+
+Unter `deploy/` liegen fertige systemd-Drop-ins und die sudoers-Regel. Ein Drop-in ergänzt die bestehende Unit, ohne sie zu ersetzen.
+
+| Datei | Wirkung |
+|---|---|
+| `deploy/systemd/aam-bot.service.d/10-hardening.conf` | Bot darf nur in `data/`, `logs/` und `static/` schreiben, keine Rechte erweitern, keine Kernel-/Systemeinstellungen ändern, nur Netzwerk über IPv4/IPv6/Unix-Sockets. |
+| `deploy/systemd/aam-bot-update.service.d/10-hardening.conf` | Leichte Härtung für den Auto-Deploy (braucht weiter `sudo` und Schreibrechte im Projektordner). |
+| `deploy/sudoers.d/aam-bot-restart` | Die sudo-Regel von oben als Datei. |
+
+Annahme: Der Bot liegt unter `/opt/discord-bot` und `DATA_DIR`/`LOG_DIR` sind nicht verlegt. Sonst `ReadWritePaths=` in der Bot-Datei anpassen.
+
+Installieren (im Projektordner):
+
+```bash
+sudo install -D -m 0644 deploy/systemd/aam-bot.service.d/10-hardening.conf /etc/systemd/system/aam-bot.service.d/10-hardening.conf
+```
+
+```bash
+sudo install -D -m 0644 deploy/systemd/aam-bot-update.service.d/10-hardening.conf /etc/systemd/system/aam-bot-update.service.d/10-hardening.conf
+```
+
+```bash
+sudo visudo -c -f deploy/sudoers.d/aam-bot-restart && sudo install -m 0440 -o root -g root deploy/sudoers.d/aam-bot-restart /etc/sudoers.d/aam-bot-restart
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl restart aam-bot
+```
+
+Prüfen:
+
+```bash
+systemctl status aam-bot --no-pager
+```
+
+```bash
+systemd-analyze security aam-bot
+```
+
+Startet der Bot danach nicht oder fehlen Schreibrechte (`Read-only file system` im Log `journalctl -u aam-bot -n 50`), Härtung wieder entfernen:
+
+```bash
+sudo rm /etc/systemd/system/aam-bot.service.d/10-hardening.conf && sudo systemctl daemon-reload && sudo systemctl restart aam-bot
+```
+
+### Lockfile (`requirements.lock`)
+
+`requirements.lock` enthält alle Pakete inklusive Unterabhängigkeiten mit festen Versionen und SHA-256-Hashes. `update.py` installiert damit (`pip install --require-hashes`), sodass nur exakt die geprüften Dateien installiert werden. Passt die Lockdatei nicht zur `requirements.txt` (z. B. nach einem Dependabot-Update, das nur `requirements.txt` ändert), installiert `update.py` wie bisher ohne Hashes und warnt; die CI zeigt einen gelben Hinweis.
+
+Lockdatei neu erzeugen (mit [pip-tools](https://github.com/jazzband/pip-tools)):
+
+```bash
+pip install pip-tools && pip-compile --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url -o requirements.lock requirements.txt
+```
+
+```bash
+python tests/lock_check.py
+```
 
 ### Cronjobs (Grabber & Artenliste)
 
@@ -888,7 +948,8 @@ Zusätzlich gibt es **versteckte Erfolge**, die erst beim Freischalten in `/achi
 | `/usersetting blacklist_remove` | `shop` | Shop wieder in Benachrichtigungen einschließen. | `/usersetting blacklist_remove shop:Antstore` |
 | `/usersetting blacklist_list` | – | Eigene Blacklist anzeigen (Shop-Name + ID). | `/usersetting blacklist_list` |
 | `/usersetting shop_list` | `country` (optional, z.B. `de`) | Alle bekannten Shops anzeigen. **Ohne** `country`-Filter nach Ländern gruppiert (Überschrift z.B. `🇦🇹 Österreich (AT)` – Ländernamen in deiner Sprache (de/en/eo, via Babel/CLDR), Gruppen alphabetisch nach Ländername, Shop-Reihenfolge innerhalb wie im Ranking). **Mit** Filter flache Liste. Zeigt Name, URL und AAM-Rating. **Community-Warnhinweise** (aus dem `Übersicht`-Tab: Stufe 1–3, Hinweis, Shop, Datum) erscheinen oben als ⚠️-Block und als ⚠️-Marker beim betroffenen Shop. Ausgabe als Embed. | `/usersetting shop_list country:ch` |
-| `/ch_delivery add` | `shop` (Name, Fuzzy-Match) | Shop manuell zur CH-Lieferliste hinzufügen (für `swiss_only`-Benachrichtigungen). Automatische CH-Shops (aus `country=ch` in der API) werden immer einbezogen. | `/ch_delivery add shop:Antstore` |
+| `/ch_delivery add` | `shop` (Name, Fuzzy-Match) | Shop zur CH-Lieferliste vorschlagen (für `swiss_only`-Benachrichtigungen). Einträge von Mods/Admins gelten sofort; alle anderen warten auf Freigabe (Hinweis im Mod-Log-Kanal) und zählen erst danach. Automatische CH-Shops (aus `country=ch` in der API) werden immer einbezogen. | `/ch_delivery add shop:Antstore` |
+| `/ch_delivery approve` | `shop` (Name) | 🔒 Mods/Admins: wartenden Vorschlag freigeben. `/ch_delivery list` markiert wartende Einträge. | `/ch_delivery approve shop:Antstore` |
 | `/ch_delivery remove` | `shop` (Name, Fuzzy-Match) | Shop aus der CH-Lieferliste entfernen. Angegeben wird der Shop-**Name** (nicht die ID). Jeder User kann eigene Einträge entfernen; Admins können alle entfernen. | `/ch_delivery remove shop:Antstore` |
 | `/ch_delivery list` | – | CH-Lieferliste anzeigen: automatisch erkannte Shops (aus API) und manuell hinzugefügte. | `/ch_delivery list` |
 | `/ai_budget status · gutschrift · gutschriften · gutschrift_entfernen · erhoehen` | nur Betreiber (`BOARD_OWNER_ID`) | KI-Budget verwalten: Übersicht aller Limits (Grundwert, Erhöhungen, Verbrauch, offene Gutschriften); Gutschrift für eine Person vergeben, anzeigen, widerrufen; globales Tages-/Monats-/Jahreslimit einmalig erhöhen. Sichtbar wie die anderen Admin-Befehle (Nachrichten verwalten), ausführen kann nur der Betreiber. | `/ai_budget gutschrift user:@Name betrag:0.50` |
@@ -1097,7 +1158,11 @@ Die Befehle mit vielen Optionen hier mit mehreren typischen Aufrufen und der jew
 | Entfallene Varianten (Sammel-DM) | täglich 10:00 (Berliner Zeit) | Verschickt die über den Tag gesammelten „nicht mehr verfügbar"-Varianten der Arten-Beobachtungen als eine Übersicht |
 | Shop-Daten-Reload | stündlich | Liest `shops_data.json` neu, schreibt Shops in DB (ohne `average_rating` und `url_override` zu überschreiben) |
 | Shop-Ratings-Sync | alle 48 Stunden | Liest AAM-Bewertungen aus Google Sheet „Händler A-Z": erst Domain-Exact-Match, dann Fuzzy-Fallback ≥81 % |
-| Abgelaufene Benachrichtigungen | täglich | Markiert Benachrichtigungen >365 Tage als `expired` und sendet Abschluss-DM |
+| Abgelaufene Benachrichtigungen | täglich | Markiert Benachrichtigungen >365 Tage als `expired` und sendet Abschluss-DM (Zustellung wird geloggt) |
+| Aufbewahrungsfristen | täglich 04:17 (Berliner Zeit) | `utils/retention.py`: Befehls-Ereignisse > 365 Tage werden zusammengefasst (Erfolge bleiben), gelöscht werden Angebots-Alarm-Merker > 90 Tage, Rabattcode-Scans > 365 Tage, KI-Tageskosten > 2 Jahre, Geocode-Cache > 180 Tage, abgeschlossene Board-Störungen > 1 Jahr |
+| Rückfragen ablaufen lassen | alle 30 Minuten | Offene 👍/🔄-Rückfragen nach Verfügbarkeits-PNs nach 48 h schließen |
+| Konto-Löschung nachholen | alle 30 Minuten | Bereiche, deren Löschung fehlschlug, erneut löschen |
+| Bewertungs-Löschung nachholen | alle 15 Minuten | Sheet-Zeilen gelöschter Bewertungen leeren, wenn es beim ersten Mal nicht ging |
 | DB VACUUM + ANALYZE | wöchentlich | Optimiert die SQLite-Datenbank |
 | Datenbank-Backup | täglich 03:30 (Berliner Zeit) | Sichert `antcheckbot.db`, `board.db` und `price_history.db` per SQLite-Backup-API (konsistent auch während geschrieben wird, danach `quick_check`) nach `data/backups/JJJJ-MM-TT/`. **Höchstens 7 Tage** werden behalten. Läuft **nur, wenn danach mindestens 2 GB frei bleiben** (vorher geschätzt, nachher geprüft) – sonst übersprungen und als gelbe Kachel auf der Statusseite gemeldet. Manuell: `/wartung aktion:Hintergrund-Jobs`. Wiederherstellen: Bot stoppen, gewünschte Datei aus dem Tagesordner nach `data/` kopieren, Bot starten. |
 | Bot-Status | alle 2 Minuten | Rotierender Discord-Status mit Ameisen-Sprüchen (20 Quotes), jeweils mit der Bot-Version davor (z. B. `v0.1.0 · …`) |
@@ -1174,7 +1239,11 @@ SQLite-Datei (in `data/`), wird beim Start automatisch angelegt. Wichtige Tabell
 | `server_info` | Server-Metadaten: Name, Mitgliederzahl, Erstelldatum, Icon-/Splash-/Banner-URL, Beschreibung (beim Join/Update aktualisiert) |
 | `user_shop_blacklist` | Blacklisted Shops pro User |
 | `shop_name_mappings` | Externer Shopname → interne Shop-ID (für Review-Bot) |
-| `ch_delivery_shops` | Shops die nach CH liefern (manuell hinzugefügt) |
+| `ch_delivery_shops` | Shops die nach CH liefern (manuell hinzugefügt; `approved=0` = Vorschlag wartet auf Freigabe) |
+| `notification_feedback` | Offene Rückfragen 👍/🔄 nach Verfügbarkeits-PNs (übersteht Neustarts, läuft nach 48 h ab) |
+| `account_delete_retry` | Konto-Löschungen, die nicht vollständig geklappt haben (werden alle 30 Minuten wiederholt) |
+| `user_event_summary` | Zusammenfassung von Befehls-Ereignissen, die älter als 365 Tage sind (für Erfolge) |
+| `review_delete_retry` | Gelöschte Bewertungen, deren Sheet-Zeile noch nicht geleert werden konnte |
 | `server_user_mappings` | User → Server-Zuordnung (für DM-Fallback) |
 | `user_seen_products` | Bereits gemeldete Produkt-IDs (Deduplizierung) |
 | `user_price_tracking` | Preis-Tracking: User → beobachtete Produkte/**Varianten** mit Baseline-Preis und letzter Benachrichtigung. `variant_id=0` = ganzes Produkt (Default, abwärtskompatibel), `variant_id>0` = konkrete Variante; PK `(user_id, product_id, variant_id)` |
@@ -1236,10 +1305,12 @@ Wird vom Grabber geschrieben und vom Bot nur gelesen. Enthält `product_price_hi
 ├── aam-bot.service          # systemd: Bot-Dienst (main.py)
 ├── aam-bot-update.service   # systemd: Oneshot-Auto-Deploy (update.py)
 ├── aam-bot-update.timer     # systemd: löst den Auto-Deploy alle 5 Min aus
+├── deploy/                  # optionale Härtung: systemd-Drop-ins + sudoers-Regel (README „Dienst härten“)
 ├── service_account.json     # Google Service Account (nicht im Git)
 ├── .env                     # Umgebungsvariablen (nicht im Git)
 ├── .env.example             # Vorlage
 ├── requirements.txt         # Laufzeit-Pakete, exakt gepinnt (getestete Versionen)
+├── requirements.lock        # alle Pakete mit SHA-256-Hashes (pip-compile, siehe „Lockfile“)
 ├── requirements-dev.txt     # zusätzlich für Tests (pytest, openpyxl, pyflakes)
 ├── .github/workflows/tests.yml  # automatische Tests auf GitHub (Push/Pull Request)
 ├── .github/dependabot.yml   # wöchentliche Update-Vorschläge für die festen Paketversionen (auf beta)
@@ -1318,6 +1389,7 @@ Wird vom Grabber geschrieben und vom Bot nur gelesen. Enthält `product_price_hi
 │   ├── backup.py            # tägliches SQLite-Backup (max. 7 Tage, ≥ 2 GB Reserve)
 │   ├── shop_stats.py        # Auswertungen für die Statistik-Seite
 │   ├── usage_stats.py       # Nutzungsstatistik (Monatssummen, ohne Admin-Befehle)
+│   ├── retention.py         # Aufbewahrungsfristen (täglicher Aufräumjob)
 │   ├── directory.py         # Daten für /art und /shop (Angebote, Bewertungen, Lieferzeit)
 │   ├── species_profile.py   # Kurzsteckbrief: Wikipedia + GBIF (mit Cache)
 │   ├── price_signal.py      # Preis-Ampel (Angebot vs. eigener 12-Monats-Preis)
@@ -1384,7 +1456,7 @@ python tests/static_check.py && python -m pytest tests/
 **Automatisch auf GitHub:** Der Workflow [`.github/workflows/tests.yml`](.github/workflows/tests.yml) führt beides bei jedem Push auf `beta`/`main` und bei jedem Pull Request aus (Python 3.13, exakt die gepinnten Versionen). **Roter Haken am Pull Request `beta` → `main` = nicht mergen**, sonst zieht der Auto-Deploy den kaputten Stand auf den Server.
 
 - **`tests/static_check.py`** – pyflakes über den gesamten Code: Syntaxfehler, undefinierte Namen, unbenutzte Importe/Variablen. Einziger ignorierter Fehlalarm: Texte in py-cord-Optionen (`discord.Option(...)` als Parameter-Annotation).
-- **`tests/test_*.py`** – pytest (385 Tests + 1 Prüfung mit echten Umrissen, nur wenn `static/*.geojson` vorhanden): alle Cogs laden, jede Board-Seite/-Aktion ohne Serverfehler, Templates, Übersetzungen; Kernlogik (Grabber-Artnamen, Arten-Matching, Termine, Sicherheit, Währungen, Texte); Benachrichtigungen (Verfügbarkeit nach Region/Gattung/Blacklist/CH, Grund von Preisänderungen, Bestand, Preis-Ampel); Rabattcode-Prüfung (KI-Antwort durch feste Antwort ersetzt); Preis-DMs (Vergleichsbasis, günstiger/teurer mit Grund, Zielpreis und Modus „ersetzt“, Ruhezeit, Varianten, gesperrte DMs → Server-Kanal, Arten-Beobachtung mit Varianten und Tages-Übersicht); Review-Bot (neue/geteilte/bearbeitete/gelöschte Bewertungen, 🟡-Fälle, Schutz vor Überschreiben fremder Zeilen, Abgleich beim Start; Discord, Sheet und KI durch Attrappen ersetzt); Angebots-Alarme („verkauft“-Erkennung, Puffer, Nachtruhe, Admin-⏸️, Ruhezeit, ✅/🔄, Rückblick); Verfügbarkeits-DMs (Regionen, gesehen, Rückfrage 👍/🔄/abgelaufen, gesperrte DMs); Schwarmflug (Meldungen lesen, Kommentar statt Meldung, Ort übernehmen, Alarm-PNs, Steckbrief) und Prognose (Tagesmerkmale, logistische Regression, AUC, Stufen, Flugfenster, Güteprüfung ohne Testjahre in der Saisonkurve, Vergleich ohne Wetter); Wochen-Digest; iNaturalist (Verknüpfen, Reaktionen, Zählregel, Rangliste; API durch feste Antworten ersetzt); Stichproben der Menüs (Preis-Tracking, Karte); KI-Werkzeuge (Art, Shop, Schwarmflug, Termine, Markt; Datenschutz: keine Orte/Namen); Gattungsname statt Art in `/art` und im KI-Werkzeug (Übersicht der Arten + „sp.“-Angebote, auch „Gattung sp.“; Arten ohne Eintrag in der Artenliste werden aus dem Shop-Artnamen gelesen, Handelswörter wie „colony“ oder „queens“ gelten nicht als Artname); KI-Chat abgesichert (Kosten auch bei Fehlern nach Werkzeug-Runden verbucht, Aus-Schalter bleibt bei gesperrter Datenbank aus, fremde Gespräche nicht fortsetzbar, keine Bilder im Verlauf, Gutschrift-PN wird bei vorübergehenden Fehlern wiederholt, globaler `/ai_reset` nur Betreiber ohne Monats-/Jahressumme zu verfälschen, Gutschriften in Datenauskunft und Löschung); Zustellung von Benachrichtigungen (Preis-, Angebots-, Verfügbarkeits- und Schwarmflug-PNs gelten erst nach Zustellung als erledigt, vorübergehende Fehler werden beim nächsten Lauf wiederholt, gesperrte DMs nicht endlos, Server-Hinweis höchstens einmal am Tag, Rückfrage nach Verfügbarkeits-PN blockiert den 5-Minuten-Check nicht, Schleifen laufen nach Fehlern weiter); Datenqualität bei Ausfällen (Grabber behält den letzten Stand nicht abrufbarer Shops, bricht bei mehr als der Hälfte Ausfällen ab und übernimmt bei Varianten-Ausfall die letzten Varianten ohne Preis-Tracking; Geodaten ersetzen eine vollständige Datei nicht durch eine lückenhafte; Backups werden erst nach einem erfolgreichen Backup rotiert); Auto-Deploy-Abbruch meldet sich einmal per DM; Board-Sicherheit (Schutz-Header gegen Einbetten und MIME-Raten, `X-Forwarded-For` nur hinter vertrautem Proxy, Abmelden entfernt beide Cookies, Captcha läuft nach 30 Minuten ab und gilt nur einmal, unbekannte Meldungs-Codes zeigen keinen fremden Text, `/chat/send` lehnt falsche JSON-Typen mit 400 ab, KI-Werkzeug-Ausgaben gekürzt und nur mit https-Links, Kurzlinks dürfen nicht ins interne Netz umleiten); Auto-Deploy mit echten Git-Repos (Rollback, abgelehnte Commits, DM).
+- **`tests/test_*.py`** – pytest (425 Tests + 1 Prüfung mit echten Umrissen, nur wenn `static/*.geojson` vorhanden): alle Cogs laden, jede Board-Seite/-Aktion ohne Serverfehler, Templates, Übersetzungen; Kernlogik (Grabber-Artnamen, Arten-Matching, Termine, Sicherheit, Währungen, Texte); Benachrichtigungen (Verfügbarkeit nach Region/Gattung/Blacklist/CH, Grund von Preisänderungen, Bestand, Preis-Ampel); Rabattcode-Prüfung (KI-Antwort durch feste Antwort ersetzt); Preis-DMs (Vergleichsbasis, günstiger/teurer mit Grund, Zielpreis und Modus „ersetzt“, Ruhezeit, Varianten, gesperrte DMs → Server-Kanal, Arten-Beobachtung mit Varianten und Tages-Übersicht); Review-Bot (neue/geteilte/bearbeitete/gelöschte Bewertungen, 🟡-Fälle, Schutz vor Überschreiben fremder Zeilen, Abgleich beim Start; Discord, Sheet und KI durch Attrappen ersetzt); Angebots-Alarme („verkauft“-Erkennung, Puffer, Nachtruhe, Admin-⏸️, Ruhezeit, ✅/🔄, Rückblick); Verfügbarkeits-DMs (Regionen, gesehen, Rückfrage 👍/🔄/abgelaufen, gesperrte DMs); Schwarmflug (Meldungen lesen, Kommentar statt Meldung, Ort übernehmen, Alarm-PNs, Steckbrief) und Prognose (Tagesmerkmale, logistische Regression, AUC, Stufen, Flugfenster, Güteprüfung ohne Testjahre in der Saisonkurve, Vergleich ohne Wetter); Wochen-Digest; iNaturalist (Verknüpfen, Reaktionen, Zählregel, Rangliste; API durch feste Antworten ersetzt); Stichproben der Menüs (Preis-Tracking, Karte); KI-Werkzeuge (Art, Shop, Schwarmflug, Termine, Markt; Datenschutz: keine Orte/Namen); Gattungsname statt Art in `/art` und im KI-Werkzeug (Übersicht der Arten + „sp.“-Angebote, auch „Gattung sp.“; Arten ohne Eintrag in der Artenliste werden aus dem Shop-Artnamen gelesen, Handelswörter wie „colony“ oder „queens“ gelten nicht als Artname); KI-Chat abgesichert (Kosten auch bei Fehlern nach Werkzeug-Runden verbucht, Aus-Schalter bleibt bei gesperrter Datenbank aus, fremde Gespräche nicht fortsetzbar, keine Bilder im Verlauf, Gutschrift-PN wird bei vorübergehenden Fehlern wiederholt, globaler `/ai_reset` nur Betreiber ohne Monats-/Jahressumme zu verfälschen, Gutschriften in Datenauskunft und Löschung); Zustellung von Benachrichtigungen (Preis-, Angebots-, Verfügbarkeits- und Schwarmflug-PNs gelten erst nach Zustellung als erledigt, vorübergehende Fehler werden beim nächsten Lauf wiederholt, gesperrte DMs nicht endlos, Server-Hinweis höchstens einmal am Tag, Rückfrage nach Verfügbarkeits-PN blockiert den 5-Minuten-Check nicht, Schleifen laufen nach Fehlern weiter); Datenqualität bei Ausfällen (Grabber behält den letzten Stand nicht abrufbarer Shops, bricht bei mehr als der Hälfte Ausfällen ab und übernimmt bei Varianten-Ausfall die letzten Varianten ohne Preis-Tracking; Geodaten ersetzen eine vollständige Datei nicht durch eine lückenhafte; Backups werden erst nach einem erfolgreichen Backup rotiert); Auto-Deploy-Abbruch meldet sich einmal per DM; Board-Sicherheit (Schutz-Header gegen Einbetten und MIME-Raten, `X-Forwarded-For` nur hinter vertrautem Proxy, Abmelden entfernt beide Cookies, Captcha läuft nach 30 Minuten ab und gilt nur einmal, unbekannte Meldungs-Codes zeigen keinen fremden Text, `/chat/send` lehnt falsche JSON-Typen mit 400 ab, KI-Werkzeug-Ausgaben gekürzt und nur mit https-Links, Kurzlinks dürfen nicht ins interne Netz umleiten); Auto-Deploy mit echten Git-Repos (Rollback, abgelehnte Commits, DM); Stabilität (Sheet-Teilausfall behält alten Stand, KI-Fehler bei Rabattcodes werden bis zu 3-mal wiederholt, Angebots-Scanner überspringt eine dauerhaft fehlerhafte Nachricht, Mod-Log verliert bei Sendefehlern nichts, Board-Datenbank rollt bei Fehlern zurück, Wechselkurse mit Wartezeit nach Fehlern); Datenschutz (geheimer Standort-Versatz und einmalige Umstellung, Löschen je Bereich in einer Transaktion mit Nachlauf, Einstellungen überschreiben keine anderen Spalten, API-Schlüssel in Logs maskiert, Statusseite ohne rohe Fehlertexte); Sicherheit (Formeln in Sheet-Zellen entschärft, kein @everyone/@here, CSRF-Token wird bei „überall abmelden“ ungültig, Upvotes je IP, ICS ohne eingeschleuste Zeilen, CH-Vorschläge erst nach Freigabe); Aufbewahrungsfristen und Lockfile-Prüfung; stille Fehler (🟢-Fehler ist kein Bewertungsfehler, Sheet-Löschung wird nachgeholt, Bewertungsdatum in Berliner Zeit, echte Zeilennummer aus der Sheets-Antwort, Digest merkt Neuheiten erst nach dem Versand, iNat-404 bei Sammelabfragen ist ein Fehler, Rückblick blendet fehlende Werte aus, leere `shops_data.json` ersetzt nicht den letzten Stand, `/run_jobs` zeigt geloggte Fehler); Prognose ohne Wetter-Nutzen höchstens „gut“.
 - **`tests/deploy_check.py`** – die Vorabprüfung, die `update.py` auf dem Server vor jedem Neustart ausführt (nur Laufzeit-Pakete nötig).
 - **`tests/board_snapshot.py`** – ruft alle Board-Seiten (Gast/Mitglied/Admin × de/en/eo) und rund 50 Formular-Aktionen auf und speichert Antworten + Datenbankinhalt. Zwei Snapshots (vor/nach einer Änderung) vergleicht `--compare`; „0 Unterschiede“ heißt: sichtbares Verhalten unverändert.
 - **`tests/command_tree_snapshot.py`** – schreibt alle Slash-Befehle (Optionen, Choices, Übersetzungen), Listener und Task-Loops als JSON – zum Vergleich vor/nach einer Änderung.
@@ -1585,7 +1657,7 @@ Liest den bestehenden Schwarmflug-Kanal (`SWARM_CHANNEL_ID`), es gibt kein neues
   - **Punkte:** 35-km-Gitter über DACH (nur innerhalb der Regions-Umrisse aus `static/*.geojson`) plus Fundort-Hotspots (0,1°-Zellen mit mindestens 3 Meldungen, Zellmitte). Wöchentlich neu (Montag 4 Uhr).
   - **Vorhersage:** März bis Oktober um 6, 9, 12, 15 und 18 Uhr für heute und morgen über die Forecast API (11 Variablen, `past_days=3`), in Paketen zu 100 Orten mit 12 s Pause (Minutengrenze 600). Je Taxon nur an Punkten in Regionen, in denen es schon gemeldet wurde. Zeitfenster = typische Flugstunden der Art, in denen es warm genug und trocken ist.
   - **Lernen:** Wetter ganzer Saisons (1.3. bis 31.10.) für alle Punkte und Jahre, Hotspots und neueste Jahre zuerst. Ab 2023 aus der Historical Forecast API (gleiche Modelle wie die Prognose), davor aus der Historical Weather API; ältere Quelle wird später durch die feinere ersetzt. Merkmale um 17 Uhr: Temperatur (auch quadratisch), Luftfeuchte, Taupunkt, Regen 24/48/72 h, Luftdruckänderung 12 h, Wind, Bewölkung, Sonnenstrahlung 10 bis 16 Uhr, Bodentemperatur, Bodenfeuchte, Tageshöchstwert, Saisonkurve und Meldeaktivität der Zelle. Flugtag = Meldung des Taxons im Umkreis von 15 km. Je Gattung/Art mit mindestens 40 Flugtagen: logistische Regression mit numpy (L2), übrige Tage als gewichtete Stichprobe (150.000). Sonst Regel aus den Steckbriefen, die höchstens „gut“ erreicht. Gelernt wird im Winter ganztags, in der Saison nur nachts; wöchentlich neu (Montag 3 Uhr) und sobald alle Lerndaten da sind.
-  - **Trefferquote:** die letzten zwei Jahre werden beim Lernen zurückgehalten und nachgerechnet: Trennschärfe (AUC) und „so viel häufiger gab es an Tagen mit sehr guter Chance eine Meldung als im Schnitt“. Für diese Prüfung wird auch die Saisonkurve nur aus den Lernjahren gebaut, damit die Testjahre nicht durchsickern. Zum Vergleich stehen darunter die Trennschärfe **ohne Wetter** (nur Jahreszeit) und nur in der **Hauptflugzeit** (Wochen mit mindestens einem Viertel der Spitzenwoche), der Treffer-Anteil absolut („0,2 % statt 0,018 %“, kleine Werte mit zwei gültigen Stellen) und die Zahl der Flugtage in den Testjahren (⚠️ unter 20: Kennzahlen unsicher). Gezählt werden Meldungen im Umkreis, nicht jeder echte Flug. Auf dem Board unter „Wie gut ist die Prognose?“, mit der Vorversion zum Vergleich (`fc_model_hist`; „–“, solange es noch keine gibt). Die neuen Vergleichswerte erscheinen nach dem nächsten Lernlauf.
+  - **Trefferquote:** die letzten zwei Jahre werden beim Lernen zurückgehalten und nachgerechnet: Trennschärfe (AUC) und „so viel häufiger gab es an Tagen mit sehr guter Chance eine Meldung als im Schnitt“. Für diese Prüfung wird auch die Saisonkurve nur aus den Lernjahren gebaut, damit die Testjahre nicht durchsickern. Zum Vergleich stehen darunter die Trennschärfe **ohne Wetter** (nur Jahreszeit) und nur in der **Hauptflugzeit** (Wochen mit mindestens einem Viertel der Spitzenwoche), der Treffer-Anteil absolut („0,2 % statt 0,018 %“, kleine Werte mit zwei gültigen Stellen) und die Zahl der Flugtage in den Testjahren (⚠️ unter 20: Kennzahlen unsicher). Gezählt werden Meldungen im Umkreis, nicht jeder echte Flug. Auf dem Board unter „Wie gut ist die Prognose?“, mit der Vorversion zum Vergleich (`fc_model_hist`; „–“, solange es noch keine gibt). **„nur Saison“:** Bringt das Wetter bei einer Art nachweislich nichts (Trennschärfe weniger als 0,02 über „ohne Wetter“ oder in der Hauptflugzeit unter 0,65), bekommt sie höchstens „gut“ und nie „sehr gut“ (also auch keinen Kanal-Post); die Tabelle markiert sie mit „nur Saison“. Modelle ohne diese Vergleichswerte bleiben unverändert.
   - **Stufen:** möglich / gut / sehr gut = 70/85/95-%-Quantil der Modellwerte in der Saison.
   - **Board:** Karte Heute/Morgen (Regionen öffentlich, Gitterpunkte nur für Mitglieder), Art-Auswahl, Liste mit Regionen, Zeitfenster und Temperatur.
   - **PN am Vorabend** (nach dem 18-Uhr-Lauf bis 21 Uhr) an alle mit Schwarmflug-Alarm, passend zu Art und Region. Stufe in „Mein Konto“: Aus, Selten (sehr gut, Standard), Normal (gut), Oft (möglich). Ruhezeiten werden beachtet, höchstens eine PN pro Tag.
@@ -1657,7 +1729,7 @@ Beim Öffnen einer Board-Seite fragt `static/intro.js` die Route `/intro.json`, 
 
 Optionale, **datenschutzfreundliche** Karte, auf der sich Community-Mitglieder freiwillig eintragen können, um ungefähr zu sehen, wer in der Nähe ist – plus eine öffentliche Termin-/Event-Ebene (Börsen/Treffen). Standardmäßig **aus** (`MAP_ENABLED=false`).
 
-**Datenschutz-Prinzipien:** Opt-in; nur **grober** Standort (Land + aus der PLZ abgeleitete, **zufällig verschobene** Näherungs-Koordinate, kein genauer Ort/Adresse); der **Discord-Name wird nicht gespeichert**, sondern live aus der ID aufgelöst (euer **Server-Anzeigename**/Nick), auf Wunsch ganz **ausblendbar**; optional nur ein **Vorname** (kein Nachname); **Kontakt** nur, wenn aktiv erlaubt (Standard: aus; dann sehen eingeloggte Mitglieder einen Link auf das Discord-Profil, der die Discord-User-ID enthält); optional nur **grobes PLZ-Gebiet** (letzte zwei Ziffern weg, Pin in der Gebietsmitte, eigene Pin-Farbe; die vollständige PLZ wird auch hier eingegeben, aber nur geprüft und **nicht gespeichert**). Gespeichert werden generell nie die volle PLZ, sondern nur Bundesland/Kanton, die ersten zwei PLZ-Ziffern und die verschobene Koordinate. Unbekannte PLZ werden abgelehnt. Alle Nutzertexte werden auf der Kartenseite HTML-maskiert, Event-Links nur mit `http(s)://`. Öffentlich sind nur **aggregierte Zahlen** je Region/Land – einzelne Pins und die Halter-Liste sehen nur über **„Login mit Discord"** angemeldete Server-Mitglieder. **Unter 18** → keine Einzel-Anzeige, aber **anonyme Mitzählung** in den Regionszahlen. **Auto-Löschung bei Server-Austritt**, jederzeit selbst löschbar (`/map_remove`) und **jährliche Bestätigung** (ohne Reaktion Löschung im nächsten Zyklus).
+**Datenschutz-Prinzipien:** Opt-in; nur **grober** Standort (Land + aus der PLZ abgeleitete, **zufällig verschobene** Näherungs-Koordinate, kein genauer Ort/Adresse); der **Discord-Name wird nicht gespeichert**, sondern live aus der ID aufgelöst (euer **Server-Anzeigename**/Nick), auf Wunsch ganz **ausblendbar**; optional nur ein **Vorname** (kein Nachname); **Kontakt** nur, wenn aktiv erlaubt (Standard: aus; dann sehen eingeloggte Mitglieder einen Link auf das Discord-Profil, der die Discord-User-ID enthält); optional nur **grobes PLZ-Gebiet** (letzte zwei Ziffern weg, Pin in der Gebietsmitte, eigene Pin-Farbe; die vollständige PLZ wird auch hier eingegeben, aber nur geprüft und **nicht gespeichert**). Gespeichert werden generell nie die volle PLZ, sondern nur Bundesland/Kanton, die ersten zwei PLZ-Ziffern und die verschobene Koordinate. Der Versatz ist je Person fest (sonst ließe sich durch mehrmaliges Speichern der Mittelpunkt ermitteln) und wird mit einem geheimen Zufallsschlüssel berechnet (HMAC-SHA256, Schlüssel `data/geo_fuzz.key`, 32 Byte, einmalig erzeugt, nicht im Repo); ohne den Schlüssel lässt er sich auch mit bekannter Discord-ID nicht zurückrechnen. Bestehende Pins wurden mit 5.3.11 einmalig umgestellt. Unbekannte PLZ werden abgelehnt. Alle Nutzertexte werden auf der Kartenseite HTML-maskiert, Event-Links nur mit `http(s)://`. Öffentlich sind nur **aggregierte Zahlen** je Region/Land – einzelne Pins und die Halter-Liste sehen nur über **„Login mit Discord"** angemeldete Server-Mitglieder. **Unter 18** → keine Einzel-Anzeige, aber **anonyme Mitzählung** in den Regionszahlen. **Auto-Löschung bei Server-Austritt**, jederzeit selbst löschbar (`/map_remove`) und **jährliche Bestätigung** (ohne Reaktion Löschung im nächsten Zyklus).
 
 **Geografie:** Karte nur für **DACH** (DE/AT/CH/LI, GeoJSON-Choropleth, umschaltbar Bundesland ⇄ PLZ-Gebiet); wer außerhalb lebt, erscheint in einer **Liste** neben der Karte. Karte rein als Vektor/GeoJSON mit **Leaflet** (self-hosted, keine externen Tiles).
 

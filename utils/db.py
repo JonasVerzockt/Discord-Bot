@@ -52,6 +52,9 @@ def _get_conn() -> sqlite3.Connection:
         conn = sqlite3.connect(DB_FILE, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
+        # Mit WAL sicher und deutlich schneller als FULL (kein fsync pro Commit, nur am Checkpoint).
+        # foreign_keys bleibt bewusst aus: Altbestand ist nicht durchgängig referenziell sauber.
+        conn.execute("PRAGMA synchronous=NORMAL")
         _local.conn = conn
     return conn
 
@@ -75,11 +78,11 @@ async def execute_db(bot, query: str, params: tuple = (), *, commit: bool = Fals
         try:
             cur = conn.cursor()
             cur.execute(query, params)
+            # erst lesen, dann committen – nötig für INSERT … RETURNING (commit+fetch)
+            rows = cur.fetchall() if fetch else None
             if commit:
                 conn.commit()
-            if fetch:
-                return cur.fetchall()
-            return cur.rowcount
+            return rows if fetch else cur.rowcount
         except Exception as e:
             try:
                 conn.rollback()   # offene Transaktion verwerfen, Verbindung bleibt nutzbar
@@ -119,6 +122,33 @@ async def execute_many(bot, query: str, seq_params, *, commit: bool = True) -> i
 
 # ── Schema ────────────────────────────────────────────────────────────────────
 # Tabellen-Definitionen: utils/schema.sql (eigene Datei, damit SQL lesbar/editierbar bleibt).
+async def execute_tx(bot, statements: list[tuple[str, tuple]]) -> int:
+    """Mehrere schreibende Queries in EINER Transaktion: alles oder nichts.
+    Gibt die Summe der betroffenen Zeilen zurück; bei Fehler Rollback + Exception."""
+    if not statements:
+        return 0
+
+    def _sync():
+        conn = _get_conn()
+        total = 0
+        try:
+            cur = conn.cursor()
+            for q, p in statements:
+                cur.execute(q, p)
+                total += max(0, cur.rowcount or 0)
+            conn.commit()
+            return total
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"❌ DB error (Transaktion, {len(statements)} Queries) | {e}")
+            raise
+
+    return await bot.loop.run_in_executor(_executor, _sync)
+
+
 _SCHEMA_FILE = Path(__file__).resolve().parent / "schema.sql"
 _SCHEMA = _SCHEMA_FILE.read_text(encoding="utf-8")
 
@@ -132,6 +162,7 @@ _EU_COUNTRIES = [
 
 # Spalten-Migrationen für bestehende DBs: (Tabelle, Spalte, DDL)
 _MIGRATIONS = [
+    ("ch_delivery_shops", "approved",     "ALTER TABLE ch_delivery_shops ADD COLUMN approved INTEGER NOT NULL DEFAULT 1"),
     ("swarm_reports",  "raw_label",       "ALTER TABLE swarm_reports ADD COLUMN raw_label TEXT"),
     ("swarm_reports",  "taxon_check",     "ALTER TABLE swarm_reports ADD COLUMN taxon_check TEXT"),
     ("swarm_reports",  "w_src",           "ALTER TABLE swarm_reports ADD COLUMN w_src TEXT"),
@@ -161,6 +192,18 @@ def _migrate_upt_variant_id(conn) -> None:
     if not cols or "variant_id" in cols:
         return
     logger.info("🔄 DB-Migration: user_price_tracking -> variant_id (PK-Rebuild)")
+    # Alles in EINER Transaktion: bricht etwas ab, bleibt die alte Tabelle unverändert
+    # (sonst hinge die DB zwischen _upt_old und neuer Tabelle fest).
+    conn.execute("BEGIN")
+    try:
+        _rebuild_upt(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _rebuild_upt(conn) -> None:
     conn.execute("ALTER TABLE user_price_tracking RENAME TO _upt_old")
     conn.execute("""
         CREATE TABLE user_price_tracking (
@@ -193,7 +236,6 @@ def _migrate_upt_variant_id(conn) -> None:
         FROM _upt_old
     """)
     conn.execute("DROP TABLE _upt_old")
-    conn.commit()
 
 
 async def init_db(bot) -> None:
@@ -208,12 +250,15 @@ async def init_db(bot) -> None:
             conn.commit()
             # Spalten-Migrationen für bestehende DBs (idempotent)
             for _table, _col, _ddl in _MIGRATIONS:
+                cols = {r[1] for r in conn.execute(f"PRAGMA table_info({_table})").fetchall()}
+                if not cols or _col in cols:
+                    continue          # Tabelle fehlt (wird nicht gebraucht) oder Spalte schon da
                 try:
                     conn.execute(_ddl)
                     conn.commit()
                     logger.info(f"🔄 DB-Migration: {_table}.{_col} Spalte hinzugefügt")
-                except Exception:
-                    pass  # Spalte bereits vorhanden
+                except Exception as e:
+                    logger.error(f"❌ DB-Migration {_table}.{_col} fehlgeschlagen: {e}")
             # PK-Rebuild-Migration: user_price_tracking um variant_id erweitern
             # (bestehende Zeilen -> variant_id=0 = "ganzes Produkt", Verhalten unveraendert)
             try:

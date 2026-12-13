@@ -35,7 +35,10 @@ from __future__ import annotations
 import csv
 import math
 import hashlib
+import hmac
 import logging
+import os
+import secrets
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -49,8 +52,10 @@ COARSE_DROP = 2
 try:
     from config import DATA_DIR
     _CSV = Path(DATA_DIR) / "plz_dach.csv"
+    _KEY_FILE = Path(DATA_DIR) / "geo_fuzz.key"
 except Exception:                       # pragma: no cover - config evtl. gestubbt
     _CSV = Path("data/plz_dach.csv")
+    _KEY_FILE = Path("data/geo_fuzz.key")
 
 # Geladener Datensatz: (country, plz) -> record-dict. Lazy, mtime-gecacht.
 _DATA: dict[tuple[str, str], dict] = {}
@@ -307,20 +312,57 @@ def resolve_coarse(country: str, plz: str) -> dict | None:
     return out
 
 
-def fuzz(lat: float, lon: float, user_id, meters: int = 3000) -> tuple[float, float]:
-    """
-    Verschiebt (lat, lon) um einen FESTEN, aus der user_id deterministisch
-    abgeleiteten Versatz (gleichverteilt in der Kreisscheibe mit Radius *meters*).
-    Stabil über Aufrufe hinweg (kein Springen) → keine Mittelungs-Rekonstruktion.
-    """
-    h = hashlib.sha256(str(user_id).encode()).digest()
-    # zwei unabhängige [0,1)-Werte aus dem Hash
-    u1 = int.from_bytes(h[0:8], "big") / 2**64
-    u2 = int.from_bytes(h[8:16], "big") / 2**64
+_KEY: bytes | None = None
+
+
+def _fuzz_key() -> bytes:
+    """Geheimer Schlüssel für den Standort-Versatz (data/geo_fuzz.key, nicht im Repo).
+    Wird beim ersten Bedarf einmalig zufällig erzeugt (secrets, 32 Byte)."""
+    global _KEY
+    if _KEY is None:
+        try:
+            _KEY = _KEY_FILE.read_bytes()
+        except FileNotFoundError:
+            key = secrets.token_bytes(32)
+            _KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(_KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(key)
+            logger.info("🗺️ Neuer Schlüssel für den Standort-Versatz erzeugt")
+            _KEY = key
+        if len(_KEY) < 16:
+            raise RuntimeError(f"{_KEY_FILE} ist beschädigt (zu kurz)")
+    return _KEY
+
+
+def _offset(digest: bytes, lat: float, meters: int) -> tuple[float, float]:
+    """Versatz (dlat, dlon) gleichverteilt in der Kreisscheibe aus 16 Byte Zufall."""
+    u1 = int.from_bytes(digest[0:8], "big") / 2**64
+    u2 = int.from_bytes(digest[8:16], "big") / 2**64
     angle = 2 * math.pi * u1
     radius = meters * math.sqrt(u2)                 # sqrt → Gleichverteilung in der Fläche
-    dnorth = radius * math.cos(angle)
-    deast = radius * math.sin(angle)
-    dlat = dnorth / 111_320.0
-    dlon = deast / (111_320.0 * max(0.1, math.cos(math.radians(lat))))
+    dlat = radius * math.cos(angle) / 111_320.0
+    dlon = radius * math.sin(angle) / (111_320.0 * max(0.1, math.cos(math.radians(lat))))
+    return dlat, dlon
+
+
+def fuzz(lat: float, lon: float, user_id, meters: int = 3000) -> tuple[float, float]:
+    """
+    Verschiebt (lat, lon) um einen FESTEN Versatz je Person (gleichverteilt in der
+    Kreisscheibe mit Radius *meters*). Der Versatz ist HMAC-SHA256(geheimer Schlüssel,
+    user_id) – ohne den Schlüssel nicht nachrechenbar, aber stabil über Aufrufe hinweg
+    (kein Springen → keine Mittelungs-Rekonstruktion).
+    """
+    h = hmac.new(_fuzz_key(), str(user_id).encode(), hashlib.sha256).digest()
+    dlat, dlon = _offset(h, lat, meters)
     return (round(lat + dlat, 5), round(lon + dlon, 5))
+
+
+def unfuzz_legacy(lat_f: float, lon_f: float, user_id, meters: int = 3000) -> tuple[float, float]:
+    """Alten, aus sha256(user_id) berechenbaren Versatz (bis 5.3.10) wieder abziehen.
+    dlat hängt nicht von der Breite ab → erst Breite, dann Länge exakt zurückrechnen."""
+    h = hashlib.sha256(str(user_id).encode()).digest()
+    dlat, _ = _offset(h, 0.0, meters)
+    lat0 = lat_f - dlat
+    _, dlon = _offset(h, lat0, meters)
+    return (lat0, lon_f - dlon)

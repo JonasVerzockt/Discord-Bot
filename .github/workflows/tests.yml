@@ -37,6 +37,12 @@ jobs:
           pip install -r requirements-dev.txt
           pip check
 
+      - name: Lockfile passt zu requirements.txt (Hinweis, blockiert nicht)
+        # Dependabot hebt nur requirements.txt an; dann hier gelb → Lockfile neu erzeugen.
+        # Bis dahin installiert der Auto-Deploy ohne Hash-Prüfung aus requirements.txt.
+        continue-on-error: true
+        run: python tests/lock_check.py
+
       - name: Statische Prüfung (undefinierte Namen, Syntaxfehler)
         run: python tests/static_check.py
 

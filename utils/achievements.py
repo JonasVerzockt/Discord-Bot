@@ -197,11 +197,23 @@ async def gather_stats(bot, user_id: str, username: str | None = None) -> dict:
                 early = True
         except (ValueError, IndexError):
             pass
+    # Ältere Ereignisse (> 1 Jahr) liegen nur noch zusammengefasst vor (utils/retention.py)
+    try:
+        summ = await execute_db(bot, "SELECT * FROM user_event_summary WHERE user_id=?", (uid,), fetch=True)
+    except Exception:
+        summ = None
+    if summ:
+        o = summ[0]
+        cmd_set |= set(filter(None, (o["cmds"] or "").split(",")))
+        cmd_total += o["cmd_total"] or 0
+        night, early = night or bool(o["night"]), early or bool(o["early"])
+        target_hit = target_hit or bool(o["target_hit"])
     s["distinct_cmds"] = len(cmd_set)
     s["cmd_set"]       = cmd_set
     s["cmd_total"]     = cmd_total
-    s["distinct_days"] = len(per_day)
-    s["max_per_day"]   = max(per_day.values()) if per_day else 0
+    s["distinct_days"] = len(per_day) + ((summ[0]["days"] or 0) if summ else 0)
+    s["max_per_day"]   = max(max(per_day.values()) if per_day else 0,
+                             (summ[0]["max_per_day"] or 0) if summ else 0)
     s["night"]         = night
     s["early"]         = early
     s["target_hit"]    = target_hit
