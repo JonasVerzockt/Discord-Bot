@@ -36,7 +36,7 @@ from utils.timez import utc_naive
 
 import discord
 
-from utils.db import execute_db
+from utils.db import execute_db, execute_tx
 from utils.timez import BERLIN
 
 logger = logging.getLogger(__name__)
@@ -51,12 +51,17 @@ DEFAULTS = {"rsvp_reminder": 1, "quiet_start": None, "quiet_end": None,
 _PREFS: dict[str, dict] = {}
 
 
+_LOADED = False                  # True, sobald load_prefs einmal geklappt hat
+
+
 async def load_prefs(bot) -> int:
     """Alle Einstellungen in den Speicher laden (beim Start)."""
+    global _LOADED
     rows = await execute_db(bot, "SELECT * FROM user_prefs", fetch=True) or []
+    fresh = {str(r["user_id"]): {k: r[k] for k in DEFAULTS} for r in rows}
     _PREFS.clear()
-    for r in rows:
-        _PREFS[str(r["user_id"])] = {k: r[k] for k in DEFAULTS}
+    _PREFS.update(fresh)
+    _LOADED = True
     return len(rows)
 
 
@@ -65,22 +70,29 @@ def prefs(uid) -> dict:
 
 
 async def set_prefs(bot, uid, **values) -> None:
+    """Nur die übergebenen Spalten schreiben. Solange der Start-Ladevorgang fehlt, wird die
+    Zeile dieser Person vorher frisch gelesen – sonst würden Standardwerte gespeicherte
+    Einstellungen überschreiben."""
     uid = str(uid)
     cols = [k for k in values if k in DEFAULTS]
     if not cols:
         return
-    merged = {**prefs(uid), **{k: values[k] for k in cols}}
+    if not _LOADED and uid not in _PREFS:
+        rows = await execute_db(bot, "SELECT * FROM user_prefs WHERE user_id=?", (uid,), fetch=True) or []
+        if rows:
+            _PREFS[uid] = {k: rows[0][k] for k in DEFAULTS}
+    new = {k: values[k] for k in cols}
+    for k in ("rsvp_reminder", "intros", "logout_before"):
+        if k in new:
+            new[k] = int(new[k] or 0)
+    names = ", ".join(cols)
+    marks = ",".join("?" * len(cols))
+    upd = ", ".join(f"{c}=excluded.{c}" for c in cols)
     await execute_db(bot,
-        "INSERT INTO user_prefs (user_id, rsvp_reminder, quiet_start, quiet_end, logout_before, ics_salt, "
-        "intros, ach_seen_at, milestones, updated_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,datetime('now')) ON CONFLICT(user_id) DO UPDATE SET "
-        "rsvp_reminder=excluded.rsvp_reminder, quiet_start=excluded.quiet_start, quiet_end=excluded.quiet_end, "
-        "logout_before=excluded.logout_before, ics_salt=excluded.ics_salt, intros=excluded.intros, "
-        "ach_seen_at=excluded.ach_seen_at, milestones=excluded.milestones, updated_at=excluded.updated_at",
-        (uid, int(merged["rsvp_reminder"]), merged["quiet_start"], merged["quiet_end"],
-         int(merged["logout_before"] or 0), merged["ics_salt"], int(merged["intros"]),
-         merged["ach_seen_at"], merged["milestones"]), commit=True)
-    _PREFS[uid] = {k: merged[k] for k in DEFAULTS}
+        f"INSERT INTO user_prefs (user_id, {names}, updated_at) VALUES (?,{marks},datetime('now')) "
+        f"ON CONFLICT(user_id) DO UPDATE SET {upd}, updated_at=excluded.updated_at",
+        (uid, *[new[c] for c in cols]), commit=True)
+    _PREFS[uid] = {**prefs(uid), **new}
 
 
 def quiet_window(start, end, hour: int) -> bool:
@@ -188,12 +200,13 @@ _EXPORT: list[tuple[str, str, bool]] = [
     ("settings", "SELECT * FROM user_settings WHERE user_id=?", False),
     ("account_prefs", "SELECT * FROM user_prefs WHERE user_id=?", False),
     ("notifications", "SELECT * FROM notifications WHERE user_id=?", False),
+    ("notification_feedback", "SELECT * FROM notification_feedback WHERE user_id=?", False),
     ("seen_products", "SELECT * FROM user_seen_products WHERE user_id=?", False),
     ("shop_blacklist", "SELECT * FROM user_shop_blacklist WHERE user_id=?", False),
     ("price_tracking", "SELECT * FROM user_price_tracking WHERE user_id=?", False),
     ("server_mappings", "SELECT * FROM server_user_mappings WHERE user_id=?", False),
     ("ch_delivery_added", "SELECT * FROM ch_delivery_shops WHERE added_by=?", False),
-    ("ai_budget_last30", "SELECT date, cost_usd FROM ai_chat_budget WHERE user_id=? ORDER BY date DESC LIMIT 30", True),
+    ("ai_budget_daily", "SELECT date, cost_usd FROM ai_chat_budget WHERE user_id=? ORDER BY date DESC", True),
     ("ai_spend_ledger", "SELECT * FROM ai_chat_user_spend WHERE user_id=? ORDER BY period_type, period_key DESC", True),
     ("ai_model_preference", "SELECT * FROM ai_chat_user_model WHERE user_id=?", True),
     ("ai_credits", "SELECT amount_usd, remaining_usd, note, created_at, used_up_at FROM ai_chat_user_credit WHERE user_id=? ORDER BY id", True),
@@ -205,6 +218,7 @@ _EXPORT: list[tuple[str, str, bool]] = [
     ("digest_subscription", "SELECT * FROM digest_subscribers WHERE user_id=?", False),
     ("achievements", "SELECT * FROM achievements WHERE user_id=?", False),
     ("events", "SELECT * FROM user_events WHERE user_id=?", False),
+    ("events_summary", "SELECT * FROM user_event_summary WHERE user_id=?", False),
     ("inat_account", "SELECT * FROM inat_accounts WHERE discord_id=?", False),
     ("inat_link_code", "SELECT * FROM inat_link_codes WHERE discord_id=?", False),
     ("inat_observations", "SELECT * FROM inat_obs WHERE discord_id=?", False),
@@ -222,6 +236,7 @@ _EXPORT: list[tuple[str, str, bool]] = [
     ("map_event_rsvp", "SELECT * FROM map_event_rsvp WHERE user_id=?", False),
     ("map_rsvp_reminded", "SELECT * FROM map_rsvp_reminded WHERE user_id=?", False),
     ("swarm_reports", "SELECT * FROM swarm_reports WHERE author_id=?", False),
+    ("swarm_season_start", "SELECT * FROM swarm_season WHERE author_id=?", False),
     ("swarm_alerts", "SELECT * FROM swarm_alerts WHERE user_id=?", False),
     ("swarm_alert_sent", "SELECT * FROM swarm_alert_sent WHERE user_id=?", False),
     ("swarm_forecast_pref", "SELECT * FROM fc_pref WHERE user_id=?", False),
@@ -233,20 +248,28 @@ async def export_user(bot, uid) -> dict:
     """Alle zu einer Discord-ID gespeicherten Daten (Art. 15 DSGVO)."""
     uid = str(int(uid))
     data: dict = {"user_id": uid, "exported_at": utc_naive().isoformat() + "Z"}
+    errors: list[str] = []
     for key, sql, as_int in _EXPORT:
         try:
             rows = await execute_db(bot, sql, (int(uid) if as_int else uid,), fetch=True) or []
             data[key] = [dict(r) for r in rows]
-        except Exception:
-            data[key] = []
+        except Exception as e:
+            # ehrlich bleiben: nicht „leer“ vortäuschen, sondern den Bereich als fehlend markieren
+            logger.error("konto export %s: %s", key, e)
+            data[key] = None
+            errors.append(key)
     # Gepostete Rabattcodes werden über den Discord-Benutzernamen zugeordnet.
     try:
         u = bot.get_user(int(uid)) or await bot.fetch_user(int(uid))
         uname = getattr(u, "name", None)
         data["discount_codes_posted"] = [dict(r) for r in await execute_db(
             bot, "SELECT * FROM discount_codes WHERE author=?", (uname,), fetch=True) or []] if uname else []
-    except Exception:
-        data["discount_codes_posted"] = []
+    except Exception as e:
+        logger.warning("konto export discount_codes: %s", e)
+        data["discount_codes_posted"] = None
+        errors.append("discount_codes_posted")
+    if errors:
+        data["incomplete"] = errors
     return data
 
 
@@ -256,6 +279,7 @@ async def export_user(bot, uid) -> dict:
 AREAS: dict[str, list[tuple[str, bool]]] = {
     "notifications": [
         ("DELETE FROM notifications WHERE user_id=?", False),
+        ("DELETE FROM notification_feedback WHERE user_id=?", False),
         ("DELETE FROM user_seen_products WHERE user_id=?", False),
         ("DELETE FROM server_user_mappings WHERE user_id=?", False),
     ],
@@ -275,6 +299,7 @@ AREAS: dict[str, list[tuple[str, bool]]] = {
         ("DELETE FROM offer_alert_seen WHERE user_id=?", False),
         ("DELETE FROM offer_alert_msgs WHERE user_id=?", False),
         ("DELETE FROM quiet_offer_queue WHERE user_id=?", False),
+        ("UPDATE ch_delivery_shops SET added_by=NULL WHERE added_by=?", False),
     ],
     # Vollständige Löschung auf Wunsch der Person („Mein Konto“). Bewusst umfassender als
     # utils/map_store.py (_delete_entry/_delete_rsvps), das beim Server-Austritt und beim
@@ -295,6 +320,7 @@ AREAS: dict[str, list[tuple[str, bool]]] = {
     "achievements": [
         ("DELETE FROM achievements WHERE user_id=?", False),
         ("DELETE FROM user_events WHERE user_id=?", False),
+        ("DELETE FROM user_event_summary WHERE user_id=?", False),
     ],
     "ai": [
         ("DELETE FROM ai_chat_history WHERE user_id=?", True),
@@ -317,31 +343,95 @@ AREAS: dict[str, list[tuple[str, bool]]] = {
         ("DELETE FROM fc_pref WHERE user_id=?", False),
         ("DELETE FROM fc_sent WHERE user_id=?", False),
         ("UPDATE swarm_reports SET author_id=NULL, place='', lat=NULL, lon=NULL WHERE author_id=?", False),
+        ("UPDATE swarm_season SET author_id=NULL WHERE author_id=?", False),
     ],
 }
 
 
-async def delete_area(bot, uid, area: str) -> int:
-    """Löscht einen Bereich (oder 'all'). Gibt die Zahl betroffener Zeilen zurück."""
+async def delete_area(bot, uid, area: str) -> tuple[int, list[str]]:
+    """Löscht einen Bereich (oder 'all'). Jeder Bereich läuft in EINER Transaktion (alles
+    oder nichts). Gibt (betroffene Zeilen, fehlgeschlagene Bereiche) zurück; fehlgeschlagene
+    Bereiche landen in account_delete_retry und werden automatisch erneut versucht."""
     uid = str(int(uid))
     names = list(AREAS) if area == "all" else [area]
-    total = 0
+    total, failed = 0, []
     for name in names:
-        for sql, as_int in AREAS.get(name, []):
-            try:
-                total += max(0, await execute_db(bot, sql, (int(uid) if as_int else uid,), commit=True) or 0)
-            except Exception as e:
-                logger.warning("konto delete %s: %s", name, e)
-    if area in ("settings", "all") and str(uid) in _PREFS:
+        stmts = [(sql, (int(uid) if as_int else uid,)) for sql, as_int in AREAS.get(name, [])]
+        try:
+            total += await execute_tx(bot, stmts)
+            await execute_db(bot, "DELETE FROM account_delete_retry WHERE user_id=? AND area=?",
+                             (uid, name), commit=True)
+        except Exception as e:
+            logger.error("🗑️ Konto-Löschung %s für %s fehlgeschlagen: %s", name, uid, e)
+            failed.append(name)
+            await _queue_retry(bot, uid, name, e)
+    if area == "all":
+        # Gepostete Rabattcodes hängen am Discord-Namen → Namen entfernen, Code bleibt
+        try:
+            u = bot.get_user(int(uid)) or await bot.fetch_user(int(uid))
+            uname = getattr(u, "name", None)
+            if uname:
+                total += max(0, await execute_db(
+                    bot, "UPDATE discount_codes SET author='' WHERE author=?", (uname,), commit=True) or 0)
+        except Exception as e:
+            logger.warning("🗑️ Rabattcode-Autor für %s nicht entfernt: %s", uid, e)
+    if area in ("settings", "all") and "settings" not in failed:
         # Einstellungen zurücksetzen, „überall abmelden“ aber behalten (sonst wären alte
         # Sitzungen wieder gültig).
         keep = prefs(uid)["logout_before"]
-        await execute_db(bot, "DELETE FROM user_prefs WHERE user_id=?", (uid,), commit=True)
-        _PREFS.pop(uid, None)
-        if keep:
-            await set_prefs(bot, uid, logout_before=keep)
-    logger.info("🗑️ Konto: Bereich %s gelöscht (%d Zeilen)", area, total)
-    return total
+        try:
+            await execute_db(bot, "DELETE FROM user_prefs WHERE user_id=?", (uid,), commit=True)
+            _PREFS.pop(uid, None)
+            if keep:
+                await set_prefs(bot, uid, logout_before=keep)
+        except Exception as e:
+            logger.error("🗑️ Konto-Einstellungen für %s nicht gelöscht: %s", uid, e)
+            failed.append("prefs")
+            await _queue_retry(bot, uid, "prefs", e)
+    logger.info("🗑️ Konto: Bereich %s gelöscht (%d Zeilen%s)", area, total,
+                f", fehlgeschlagen: {', '.join(failed)}" if failed else "")
+    return total, failed
+
+
+async def _queue_retry(bot, uid: str, area: str, err: Exception) -> None:
+    try:
+        await execute_db(bot,
+            "INSERT INTO account_delete_retry (user_id, area, attempts, last_error) VALUES (?,?,0,?) "
+            "ON CONFLICT(user_id, area) DO UPDATE SET last_error=excluded.last_error",
+            (uid, area, str(err)[:200]), commit=True)
+    except Exception as e:
+        logger.error("🗑️ Nachlauf für %s/%s nicht vorgemerkt: %s", uid, area, e)
+
+
+async def retry_pending_deletes(bot) -> int:
+    """Vorgemerkte, fehlgeschlagene Löschungen erneut ausführen. Gibt die Zahl erledigter zurück."""
+    rows = await execute_db(bot, "SELECT user_id, area FROM account_delete_retry ORDER BY created_at",
+                            fetch=True) or []
+    done = 0
+    for r in rows:
+        uid, area = r["user_id"], r["area"]
+        await execute_db(bot, "UPDATE account_delete_retry SET attempts=attempts+1 WHERE user_id=? AND area=?",
+                         (uid, area), commit=True)
+        try:
+            if area == "prefs":
+                keep = prefs(uid)["logout_before"]
+                await execute_db(bot, "DELETE FROM user_prefs WHERE user_id=?", (uid,), commit=True)
+                _PREFS.pop(uid, None)
+                if keep:
+                    await set_prefs(bot, uid, logout_before=keep)
+                await execute_db(bot, "DELETE FROM account_delete_retry WHERE user_id=? AND area=?",
+                                 (uid, area), commit=True)
+                ok = True
+            else:
+                _n, failed = await delete_area(bot, uid, area)
+                ok = not failed
+        except Exception as e:
+            logger.error("🗑️ Nachlauf %s/%s: %s", uid, area, e)
+            ok = False
+        done += ok
+    if rows:
+        logger.info("🗑️ Lösch-Nachlauf: %d/%d erledigt", done, len(rows))
+    return done
 
 
 # ── Daten für die Seite ───────────────────────────────────────────────────────

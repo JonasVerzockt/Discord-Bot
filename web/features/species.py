@@ -22,6 +22,7 @@ Aus cogs/board.py herausgelöst (5.0.0); Logik unverändert.
 
 import logging
 import asyncio
+import time
 import re
 from aiohttp import web
 from utils import board_swarm as SWB, shop_stats
@@ -124,7 +125,7 @@ async def _finder(req, idx: dict, lang: str) -> dict:
     ch_ids = set()
     if land == "chd":
         ch_ids = {str(r["shop_id"]) for r in await execute_db(req.app[BOT_KEY],
-                  "SELECT shop_id FROM ch_delivery_shops", fetch=True) or []}
+                  "SELECT shop_id FROM ch_delivery_shops WHERE approved=1", fetch=True) or []}
     watched = await _my_watches(req.app[BOT_KEY], uid) if uid else set()
 
     def shop_ok(dom):
@@ -175,6 +176,10 @@ async def h_inat(req):
                    groups=sorted(groups.items(), key=lambda g: g[0].lower()))
 
 
+_CARD_CACHE: dict[tuple[str, str], tuple[float, bytes]] = {}
+_CARD_TTL, _CARD_MAX = 3600, 200
+
+
 async def h_art_card(req):
     """Teilbare Artenkarte als PNG (Download-Button auf der Artseite)."""
     from utils import directory as dirx, species_card, season as SEA
@@ -186,12 +191,20 @@ async def h_art_card(req):
     sp = await asyncio.to_thread(dirx.find_species, name)
     if not sp:
         raise web.HTTPNotFound()
-    trend = await asyncio.to_thread(dirx.price_trend, sp, 12)
-    prof = await SEA.profile(req.app[BOT_KEY], sp["key"])
-    url = (BOARD_PUBLIC_URL.split("://", 1)[-1] + f"/art/{dirx.slug(sp['name'])}") if BOARD_PUBLIC_URL else ""
-    png = await asyncio.to_thread(species_card.render, sp, trend, lang, prof,
-                                  SEA.MONTHS_SHORT.get(lang, SEA.MONTHS_SHORT["de"]), url)
     fn = dirx.slug(sp["name"]) + ".png"
+    key = (fn, lang)
+    hit = _CARD_CACHE.get(key)
+    if hit and time.monotonic() - hit[0] < _CARD_TTL:
+        png = hit[1]                                 # Rendern ist teuer → 1 h aus dem Speicher
+    else:
+        trend = await asyncio.to_thread(dirx.price_trend, sp, 12)
+        prof = await SEA.profile(req.app[BOT_KEY], sp["key"])
+        url = (BOARD_PUBLIC_URL.split("://", 1)[-1] + f"/art/{dirx.slug(sp['name'])}") if BOARD_PUBLIC_URL else ""
+        png = await asyncio.to_thread(species_card.render, sp, trend, lang, prof,
+                                      SEA.MONTHS_SHORT.get(lang, SEA.MONTHS_SHORT["de"]), url)
+        if len(_CARD_CACHE) >= _CARD_MAX:
+            _CARD_CACHE.pop(min(_CARD_CACHE, key=lambda k: _CARD_CACHE[k][0]))
+        _CARD_CACHE[key] = (time.monotonic(), png)
     return web.Response(body=png, content_type="image/png",
                         headers={"Cache-Control": "public, max-age=3600",
                                  "Content-Disposition": f'inline; filename="{fn}"'})

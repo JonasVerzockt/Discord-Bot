@@ -27,19 +27,26 @@ import sqlite3
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+import logging
+
 from utils.db import execute_db
 from utils import directory as D
+
+logger = logging.getLogger(__name__)
 
 MIN_REVIEWS_BEST = 4        # „bestbewertet“ erst ab so vielen Bewertungen im Jahr
 MIN_DELIVERY = 3            # „schnellster Versand“ erst ab so vielen Angaben
 
 
-async def _one(bot, sql: str, params: tuple = ()) -> int:
+async def _one(bot, sql: str, params: tuple = ()) -> int | None:
+    """Eine Zahl aus der DB. None = konnte nicht ermittelt werden (Rückblick blendet
+    den Wert dann aus, statt eine falsche 0 zu zeigen)."""
     try:
         r = await execute_db(bot, sql, params, fetch=True)
         return int(r[0][0] or 0) if r else 0
     except Exception:
-        return 0
+        logger.warning("Rückblick: Wert nicht ermittelbar (%s)", sql[:60], exc_info=True)
+        return None
 
 
 def _reviews(year: int) -> dict:
@@ -48,7 +55,10 @@ def _reviews(year: int) -> dict:
         from utils.sheet import sheet
         rows = getattr(sheet, "_rows", None) or []
     except Exception:
+        logger.warning("Rückblick: Bewertungs-Sheet nicht verfügbar", exc_info=True)
         rows = []
+    if not rows:                     # Sheet nicht geladen → Anzahl unbekannt, nicht 0
+        return {"count": None, "avg": None, "most": [], "best": []}
     per: dict[str, list] = defaultdict(list)
     total = 0
     for r in rows[1:]:
@@ -117,10 +127,18 @@ async def community(bot, year: int) -> dict:
     await ensure_rates()
     y = str(year)
     rv = await asyncio.to_thread(_reviews, year)
-    drops = await asyncio.to_thread(_price_drops, year)
-    new_shops = await execute_db(
-        bot, "SELECT name FROM known_shops WHERE substr(first_seen,1,4)=? ORDER BY first_seen",
-        (y,), fetch=True) or []
+    try:
+        drops = await asyncio.to_thread(_price_drops, year)
+    except Exception:
+        logger.warning("Rückblick: Preisstürze nicht ermittelbar", exc_info=True)
+        drops = []
+    try:
+        new_shops = await execute_db(
+            bot, "SELECT name FROM known_shops WHERE substr(first_seen,1,4)=? ORDER BY first_seen",
+            (y,), fetch=True) or []
+    except Exception:
+        logger.warning("Rückblick: neue Shops nicht ermittelbar", exc_info=True)
+        new_shops = None
     fastest = None
     try:
         rows = await execute_db(
@@ -130,12 +148,12 @@ async def community(bot, year: int) -> dict:
         if rows:
             fastest = (rows[0]["shop"], round(rows[0]["a"], 1), rows[0]["n"])
     except Exception:
-        pass
+        logger.warning("Rückblick: Versandzeiten nicht ermittelbar", exc_info=True)
     return {
         "year": year,
         "reviews": rv,
         "new_species": await _one(bot, "SELECT COUNT(*) FROM known_species WHERE substr(first_seen,1,4)=?", (y,)),
-        "new_shops": [r["name"] for r in new_shops if r["name"]],
+        "new_shops": None if new_shops is None else [r["name"] for r in new_shops if r["name"]],
         "drops": drops,
         "fastest": fastest,
         "codes": await _one(bot, "SELECT COUNT(DISTINCT lower(code)) FROM discount_codes "
@@ -238,6 +256,8 @@ async def _inat(bot, uid: str, year: int) -> dict:
 
 
 def mask(n) -> str:
+    if n is None:
+        return "–"
     try:
         n = int(n)
     except (TypeError, ValueError):

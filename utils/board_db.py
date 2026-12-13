@@ -128,8 +128,12 @@ async def board_one(query: str, params: tuple = ()):
 async def board_exec(query: str, params: tuple = ()) -> int:
     def _s():
         c = _conn()
-        cur = c.execute(query, params)
-        c.commit()
+        try:
+            cur = c.execute(query, params)
+            c.commit()
+        except BaseException:
+            c.rollback()                  # sonst bleibt die geteilte Verbindung in offener Transaktion
+            raise
         return cur.lastrowid if query.strip().lower().startswith("insert") else cur.rowcount
     return await _run(_s)
 
@@ -140,7 +144,11 @@ async def board_execmany(query: str, seq) -> int:
         return 0
     def _s():
         c = _conn()
-        cur = c.executemany(query, rows)
-        c.commit()
+        try:
+            cur = c.executemany(query, rows)
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
         return cur.rowcount
     return await _run(_s)

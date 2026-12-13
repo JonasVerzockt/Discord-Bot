@@ -57,6 +57,12 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 logger = logging.getLogger("grabber")
+try:                                   # API-Schlüssel aus URLs in Fehlermeldungen maskieren
+    from utils.logging_setup import RedactSecrets as _Redact
+    for _h in logging.getLogger().handlers:
+        _h.addFilter(_Redact())
+except Exception:                      # pragma: no cover - Grabber läuft auch eigenständig
+    pass
 
 # ── Konfiguration ─────────────────────────────────────────────────────────────
 try:
@@ -506,6 +512,8 @@ CREATE TABLE IF NOT EXISTS product_price_history (
 );
 CREATE INDEX IF NOT EXISTS idx_pph_product
     ON product_price_history(product_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pph_time
+    ON product_price_history(recorded_at);
 
 CREATE TABLE IF NOT EXISTS variant_price_history (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -661,8 +669,12 @@ def _track_prices(shop_map: dict) -> tuple[int, int, int, int, int]:
     Produkte mit Preis 0 werden ignoriert.
     Gibt (neue Einträge, gecheckte Produkte) zurück.
     """
-    conn = sqlite3.connect(PRICE_HISTORY_DB)
+    conn = sqlite3.connect(PRICE_HISTORY_DB, timeout=30)
     try:
+        # WAL: Bot-Leser (Preis-Verlauf, Statistik) blockieren den Grabber nicht und umgekehrt;
+        # die Einstellung bleibt in der Datei gespeichert.
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.executescript(_PRICE_HISTORY_SCHEMA)
         conn.commit()
         cur = conn.cursor()
@@ -762,8 +774,8 @@ def _track_prices(shop_map: dict) -> tuple[int, int, int, int, int]:
 
 # ── Hauptprogramm ─────────────────────────────────────────────────────────────
 
-def _run_price_tracking(shop_map: dict) -> None:
-    """Preis-/Bestands-History fortschreiben (Fehler sind nicht kritisch)."""
+def _run_price_tracking(shop_map: dict) -> bool:
+    """Preis-/Bestands-History fortschreiben. False = fehlgeschlagen (Lauf zählt trotzdem)."""
     try:
         new_entries, checked, v_new, v_checked, s_new = _track_prices(shop_map)
         logger.info(
@@ -780,8 +792,13 @@ def _run_price_tracking(shop_map: dict) -> None:
             PRICE_HISTORY_DB.touch()
         except OSError as e:
             logger.warning(f"⚠️ price_history.db touch fehlgeschlagen: {e}")
+        return True
     except Exception as e:
-        logger.warning(f"⚠️ Preis-Tracking fehlgeschlagen (nicht kritisch): {e}")
+        # shops_data.json ist schon geschrieben – der Lauf zählt, aber Preisverlauf/
+        # Preis-PNs fehlen für diese Stunde. Sichtbar machen statt nur warnen.
+        logger.error(f"❌ Preis-Tracking fehlgeschlagen (Preisverlauf dieser Stunde fehlt): {e}",
+                     exc_info=True)
+        return False
 
 
 # Mehr als dieser Anteil Shops ohne Produkte → Lauf abbrechen, alte Datei bleibt
@@ -884,14 +901,16 @@ def main():
         tmp.replace(OUTPUT_FILE)
 
         # 4. Preis-History tracken (nicht mit übernommenen Varianten: die Preise wären alt)
+        price_note = ""
         if variants_failed:
             logger.warning("⚠️ Preis-Tracking ausgelassen (Varianten nicht aktuell)")
-        else:
-            _run_price_tracking(shop_map)
+            price_note = " · Preis-Tracking ausgelassen"
+        elif _run_price_tracking(shop_map) is False:
+            price_note = " · ⚠️ Preis-Tracking fehlgeschlagen"
 
         elapsed = time.monotonic() - start
         logger.info(
-            f"✅ Fertig: {len(shop_map)} Shops / {total_products} Produkte "
+            f"✅ Fertig: {len(shop_map)} Shops / {total_products} Produkte{price_note} "
             f"-> {OUTPUT_FILE} ({elapsed:.1f}s)"
         )
 

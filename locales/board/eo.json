@@ -746,6 +746,7 @@
   "konto_m_inat_code": "Kodo kreita. Enmetu ĝin en vian iNat-biografion kaj poste kontrolu.",
   "konto_m_inat_unlinked": "iNaturalist malligita.",
   "konto_m_area_deleted": "Datumoj forigitaj.",
+  "konto_m_delete_partial": "Parto de viaj datumoj ne povis esti forigita nun. La roboto aŭtomate reprovos, vi faru nenion.",
   "konto_m_logout": "Vi nun estas elsalutinta sur ĉiuj aparatoj.",
   "intro_skip": "Klaku aŭ premu Esc por preterpasi",
   "konto_intros": "Mallongaj enkondukoj okaze de eventoj ĉe malfermo de la tabulo (festotagoj, datrevenoj, novaj atingoj)",
@@ -1156,6 +1157,8 @@
   "fc_q_abs": "{hi} anstataŭ {base}",
   "fc_q_season": "sen vetero {x}",
   "fc_q_peak": "flugtempo {x}",
+  "fc_q_season_only": "nur sezono",
+  "fc_q_season_only_tip": "La vetero apenaŭ plibonigas la prognozon por ĉi tiu taksono (malpli ol 0,02 super „sen vetero“ aŭ sub 0,65 en la flugtempo). Ĝi do ricevas maksimume „bona“, neniam „tre bona“.",
   "fc_q_test": "en testo: {n}",
   "fc_q_few_tip": "Malmultaj flugtagoj en la testjaroj – la nombroj povas multe varii.",
   "fc_q_noprev_tip": "Ankoraŭ neniu antaŭa versio: aperas plej frue 60 tagojn post lernado, kiam oni relernis."

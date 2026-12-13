@@ -42,8 +42,15 @@ from utils.timez import berlin_from_utc_naive
 from utils.grabber_run import run_grabber, format_data_status, GRABBER_TIMEOUT
 from cogs.server_settings import admin_or_manage_messages, allowed_channel
 
+from config import MOD_LOG_CHANNEL_ID
+
 logger = logging.getLogger(__name__)
 
+
+
+def _is_mod(ctx) -> bool:
+    perms = getattr(ctx.author, "guild_permissions", None)
+    return bool(ctx.guild and perms and (perms.administrator or perms.manage_messages))
 
 class ShopAdminCog(commands.Cog, name="ShopAdmin"):
 
@@ -288,15 +295,58 @@ class ShopAdminCog(commands.Cog, name="ShopAdmin"):
             return
         shop_name = best[0]
         shop_id   = next(sid for sid, name in shop_names.items() if name == shop_name)
-        # ch_delivery_shops wird zentral in utils/db.py:init_db() angelegt.
+        # Alle dürfen vorschlagen; ohne Mod-Rechte wartet der Eintrag auf Admin-Freigabe
+        # (sonst könnte jede Person Benachrichtigungen im CH-Modus verfälschen).
+        admin = _is_mod(ctx)
         rc = await execute_db(
             self.bot,
-            "INSERT OR IGNORE INTO ch_delivery_shops (shop_id, added_by, added_at) VALUES (?, ?, ?)",
-            (shop_id, str(ctx.author.id), utc_naive().strftime("%Y-%m-%d %H:%M")),
+            "INSERT OR IGNORE INTO ch_delivery_shops (shop_id, added_by, added_at, approved) VALUES (?, ?, ?, ?)",
+            (shop_id, str(ctx.author.id), utc_naive().strftime("%Y-%m-%d %H:%M"), 1 if admin else 0),
             commit=True,
         )
-        key = "ch_delivery_add_success" if rc else "ch_delivery_exists"
-        await ctx.respond(l10n.get(key, lang, shop=shop_name), ephemeral=True)
+        if not rc:
+            await ctx.respond(l10n.get("ch_delivery_exists", lang, shop=shop_name), ephemeral=True)
+            return
+        if admin:
+            await ctx.respond(l10n.get("ch_delivery_add_success", lang, shop=shop_name), ephemeral=True)
+            return
+        await ctx.respond(l10n.get("ch_delivery_add_pending", lang, shop=shop_name), ephemeral=True)
+        await self._notify_ch_pending(ctx, shop_name)
+
+    async def _notify_ch_pending(self, ctx, shop_name: str) -> None:
+        """Mods im Mod-Log-Kanal auf den offenen Vorschlag hinweisen (falls konfiguriert)."""
+        if not MOD_LOG_CHANNEL_ID:
+            return
+        ch = self.bot.get_channel(MOD_LOG_CHANNEL_ID)
+        if ch is None:
+            return
+        try:
+            lang = await get_user_lang(self.bot, 0, ch.guild.id if getattr(ch, "guild", None) else None)
+            await ch.send(l10n.get("ch_delivery_pending_modlog", lang, shop=shop_name,
+                                   user=f"<@{ctx.author.id}>"))
+        except Exception as e:
+            logger.warning("CH-Vorschlag-Hinweis an Mod-Log fehlgeschlagen: %s", e)
+
+    @ch_delivery.command(name="approve", description="🔒 [Admin] Approve a suggested shop for the CH delivery list", description_localizations={"de": "🔒 [Admin] Vorgeschlagenen Shop für die CH-Lieferliste freigeben"})
+    @admin_or_manage_messages()
+    @allowed_channel()
+    async def ch_delivery_approve(
+        self,
+        ctx: discord.ApplicationContext,
+        shop: discord.Option(str, "Shop name", description_localizations={"de": 'Shop-Name', "en-US": 'Shop name'}, required=True),
+    ):
+        lang = await get_user_lang(self.bot, ctx.author.id, ctx.guild_id)
+        shop_data = await load_shop_data(self.bot)
+        shop_names = {sid: sd["name"] for sid, sd in shop_data.items()}
+        best = next((m for m in process.extract(shop, shop_names.values(), limit=3) if m[1] > 75), None)
+        if not best:
+            await ctx.respond(l10n.get("shop_not_found", lang), ephemeral=True)
+            return
+        shop_id = next(sid for sid, name in shop_names.items() if name == best[0])
+        rc = await execute_db(self.bot, "UPDATE ch_delivery_shops SET approved=1 WHERE shop_id=? AND approved=0",
+                              (shop_id,), commit=True)
+        key = "ch_delivery_approved" if rc else "ch_delivery_not_pending"
+        await ctx.respond(l10n.get(key, lang, shop=best[0]), ephemeral=True)
 
     @ch_delivery.command(name="remove", description="Remove a shop from the CH delivery list", description_localizations={"de": "Shop aus der CH-Lieferliste entfernen"})
     @allowed_channel()
@@ -350,7 +400,7 @@ class ShopAdminCog(commands.Cog, name="ShopAdmin"):
         try:
             rows = await execute_db(
                 self.bot,
-                "SELECT shop_id, added_by, added_at FROM ch_delivery_shops ORDER BY added_at DESC",
+                "SELECT shop_id, added_by, added_at, approved FROM ch_delivery_shops ORDER BY approved, added_at DESC",
                 fetch=True,
             )
         except Exception:
@@ -362,11 +412,14 @@ class ShopAdminCog(commands.Cog, name="ShopAdmin"):
         lines = [l10n.get("ch_delivery_header", lang)]
         for r in rows:
             shop_name = shop_data.get(str(r["shop_id"]), {}).get("name", r["shop_id"])
-            lines.append(l10n.get(
+            line = l10n.get(
                 "ch_delivery_entry", lang,
-                shop=shop_name, user=f"<@{r['added_by']}>",
+                shop=shop_name, user=f"<@{r['added_by']}>" if r["added_by"] else "–",
                 timestamp=berlin_from_utc_naive(r["added_at"], "%Y-%m-%d %H:%M", "%d.%m.%Y %H:%M %Z"),
-            ))
+            )
+            if not r["approved"]:
+                line += " " + l10n.get("ch_delivery_pending_mark", lang)
+            lines.append(line)
         await send_embeds(ctx, "\n".join(lines), ephemeral=True)
 
 

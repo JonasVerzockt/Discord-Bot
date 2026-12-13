@@ -261,7 +261,7 @@ async def _konto_preis_neu(req, form, uid, lang, bot, act):
     """Aktion preis/neu."""
     from utils.price_tracking import _find_products_for_tracking, save_tracking
     species = (form.get("species") or "").strip()[:80]
-    sel = {str(x) for x in form.getall("sel", [])}
+    sel = {str(x)[:80] for x in form.getall("sel", [])[:200]}      # Obergrenze gegen Riesen-Formulare
     if not species or not sel:
         raise _konto_back(req, "nothing", "preise")
     found = await _find_products_for_tracking(bot, species)
@@ -360,7 +360,7 @@ async def _konto_schlagwort_neu(req, form, uid, lang, bot, act):
     cnt = await execute_db(bot, "SELECT COUNT(*) AS n FROM offer_keywords WHERE user_id=?", (uid,), fetch=True)
     have = cnt[0]["n"] if cnt else 0
     added = []
-    for part in re.split(r"[;,]", form.get("kw") or ""):
+    for part in re.split(r"[;,]", str(form.get("kw") or "")[:500]):
         raw = part.strip()
         kw = _plain(raw)
         if not (2 <= len(kw) <= 80) or have >= MAX_KEYWORDS:
@@ -527,8 +527,8 @@ async def _konto_loeschen(req, form, uid, lang, bot, act):
         raise _konto_back(req, "error", "daten")
     if area != "all" and area not in ACC.AREAS:
         raise _konto_back(req, "error", "daten")
-    await ACC.delete_area(bot, uid, area)
-    raise _konto_back(req, "area_deleted", "daten")
+    _n, failed = await ACC.delete_area(bot, uid, area)
+    raise _konto_back(req, "delete_partial" if failed else "area_deleted", "daten")
 
 
 # Aktion (URL /konto/<aktion>) → Handler. Jeder Handler endet mit raise (Redirect/Fehler)
@@ -574,8 +574,8 @@ async def h_konto_post(req):
             if hmac.compare_digest(str(form.get("csrf", "")), _member_csrf(former)) \
                     and form.get("area") == "all" and form.get("sure") \
                     and _rate("konto:" + _hmac("konto", former), 40, 300):
-                await ACC.delete_area(req.app[BOT_KEY], former, "all")
-                resp = web.HTTPSeeOther(f"/konto?lang={lang}&m=left_deleted")
+                _n, failed = await ACC.delete_area(req.app[BOT_KEY], former, "all")
+                resp = web.HTTPSeeOther(f"/konto?lang={lang}&m={'delete_partial' if failed else 'left_deleted'}")
                 resp.del_cookie(_MEMBER_COOKIE)
                 resp.del_cookie(_ADMIN_COOKIE)
                 logger.info("👤 Konto: Daten nach Server-Austritt gelöscht (%s)", former)

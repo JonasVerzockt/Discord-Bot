@@ -44,7 +44,7 @@ from cogs.server_settings import admin_or_manage_messages, allowed_channel
 logger = logging.getLogger(__name__)
 
 # Parameternamen, deren WERT nicht geloggt wird (nur der Name bleibt sichtbar).
-_SENSITIVE_PARAMS = {"user_id", "user", "text", "code"}
+_SENSITIVE_PARAMS = {"user_id", "user", "text", "code", "login", "schlagwort"}
 _HIDDEN = "‹ausgeblendet›"
 
 # Bekannte Text-Trigger (lowercase, exakt) – nur diese werden protokolliert.
@@ -225,36 +225,50 @@ class CommandLogCog(commands.Cog, name="CommandLog"):
     # ── Gebündelter Kanal-Post ───────────────────────────────────────────────
     @tasks.loop(seconds=_FLUSH_SECONDS)
     async def flush_log(self):
-        if not self._buffer or not MOD_LOG_CHANNEL_ID:
-            return
-        channel = self.bot.get_channel(MOD_LOG_CHANNEL_ID)
-        if channel is None:
-            if not self._warned_missing_channel:
-                logger.warning("⚠️ MOD_LOG_CHANNEL_ID gesetzt, aber Kanal nicht gefunden.")
-                self._warned_missing_channel = True
-            self._buffer.clear()
-            return
-
-        entries = self._buffer[:]
-        self._buffer.clear()
-        lang = await get_user_lang(self.bot, 0, channel.guild.id if channel.guild else None)
-
-        lines = []
-        for e in entries:
-            user = f"<@{e['uid']}>" if e["uid"] else e["uname"]
-            chan = f"<#{e['cid']}>" if e["cid"] else "?"
-            mark = "❌ " if str(e["status"]).startswith("error") else ("💬 " if e["status"] == "text" else "")
-            params = f" {e['params']}" if e["params"] else ""
-            lines.append(f"{mark}`{e['ts']}` {user} `{e['command']}`{params} · {chan}")
-
         try:
-            for i, chunk in enumerate(_chunk_lines(lines)):
+            if not self._buffer or not MOD_LOG_CHANNEL_ID:
+                return
+            channel = self.bot.get_channel(MOD_LOG_CHANNEL_ID)
+            if channel is None:
+                if not self._warned_missing_channel:
+                    logger.warning("⚠️ MOD_LOG_CHANNEL_ID gesetzt, aber Kanal nicht gefunden.")
+                    self._warned_missing_channel = True
+                self._buffer.clear()
+                return
+
+            entries = self._buffer[:]
+            lang = await get_user_lang(self.bot, 0, channel.guild.id if channel.guild else None)
+
+            # Einträge blockweise posten; aus dem Puffer erst NACH erfolgreichem Senden
+            # entfernen, damit ein Discord-Fehler keine Log-Zeilen verschluckt.
+            groups: list[tuple[str, list[dict]]] = []
+            cur, cur_entries = "", []
+            for e in entries:
+                user = f"<@{e['uid']}>" if e["uid"] else e["uname"]
+                chan = f"<#{e['cid']}>" if e["cid"] else "?"
+                mark = "❌ " if str(e["status"]).startswith("error") else ("💬 " if e["status"] == "text" else "")
+                params = f" {e['params']}" if e["params"] else ""
+                ln = f"{mark}`{e['ts']}` {user} `{e['command']}`{params} · {chan}"[:_EMBED_LIMIT - 1]
+                if cur and len(cur) + len(ln) + 1 > _EMBED_LIMIT:
+                    groups.append((cur.rstrip("\n"), cur_entries)); cur, cur_entries = "", []
+                cur += ln + "\n"; cur_entries.append(e)
+            if cur.strip():
+                groups.append((cur.rstrip("\n"), cur_entries))
+
+            for i, (chunk, done) in enumerate(groups):
                 embed = discord.Embed(description=chunk, color=ADMIN_COLOR)
                 if i == 0:
                     embed.title = l10n.get("cmdlog_title", lang)
-                await channel.send(embed=embed)
-        except discord.HTTPException as e:
-            logger.error("❌ command_log Kanal-Post fehlgeschlagen: %s", e)
+                try:
+                    await channel.send(embed=embed)
+                except Exception as e:
+                    logger.error("❌ command_log Kanal-Post fehlgeschlagen (%d Einträge bleiben im Puffer): %s",
+                                 sum(len(g[1]) for g in groups[i:]), e)
+                    break
+                sent = {id(x) for x in done}
+                self._buffer = [x for x in self._buffer if id(x) not in sent]
+        except Exception:
+            logger.error("❌ Schleife CommandLogCog.flush_log fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @flush_log.before_loop
     async def _before_flush(self):
@@ -265,18 +279,21 @@ class CommandLogCog(commands.Cog, name="CommandLog"):
     async def cleanup_log(self):
         # Erst die Monatssummen der öffentlichen Nutzungsstatistik sichern, DANN löschen –
         # so gehen durch die Retention keine Zahlen verloren.
-        await self._aggregate_usage()
         try:
-            days = int(COMMAND_LOG_RETENTION_DAYS)
-            rc = await execute_db(
-                self.bot,
-                "DELETE FROM command_log WHERE created_at < datetime('now', ?)",
-                (f"-{days} days",), commit=True,
-            )
-            if rc:
-                logger.info("🧹 command_log: %s alte Einträge gelöscht (> %s Tage)", rc, days)
-        except Exception as e:
-            logger.error("❌ command_log Cleanup fehlgeschlagen: %s", e)
+            await self._aggregate_usage()
+            try:
+                days = int(COMMAND_LOG_RETENTION_DAYS)
+                rc = await execute_db(
+                    self.bot,
+                    "DELETE FROM command_log WHERE created_at < datetime('now', ?)",
+                    (f"-{days} days",), commit=True,
+                )
+                if rc:
+                    logger.info("🧹 command_log: %s alte Einträge gelöscht (> %s Tage)", rc, days)
+            except Exception as e:
+                logger.error("❌ command_log Cleanup fehlgeschlagen: %s", e)
+        except Exception:
+            logger.error("❌ Schleife CommandLogCog.cleanup_log fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     async def _aggregate_usage(self):
         try:

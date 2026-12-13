@@ -55,7 +55,8 @@ def community_embed(d: dict, lang: str) -> discord.Embed:
                       url=(f"{BOARD_PUBLIC_URL}/rueckblick/{y}" if BOARD_PUBLIC_URL else None))
     e.description = t("yr_intro", year=y, next=y + 1)
     rv = d["reviews"]
-    lines = [t("yr_reviews", n=rv["count"])]
+    # Fehlende Werte (None = nicht ermittelbar) werden ausgeblendet, nicht als 0 gezeigt
+    lines = [t("yr_reviews", n=rv["count"])] if rv["count"] is not None else []
     if rv["avg"] is not None:
         lines.append(t("yr_reviews_avg", avg=f"{rv['avg']:.2f}".replace(".", ",")))
     if rv["most"]:
@@ -66,21 +67,28 @@ def community_embed(d: dict, lang: str) -> discord.Embed:
     if d["fastest"]:
         s, a, n = d["fastest"]
         lines.append(t("yr_fastest", shop=_shop_name(s), d=f"{a:.1f}".replace(".", ","), n=n))
-    e.add_field(name=t("yr_h_reviews"), value="\n".join(lines)[:1020], inline=False)
+    if lines:
+        e.add_field(name=t("yr_h_reviews"), value="\n".join(lines)[:1020], inline=False)
 
-    lines = [t("yr_new_species", n=d["new_species"]),
-             t("yr_new_shops", n=len(d["new_shops"]))]
-    if d["new_shops"]:
-        lines[-1] += ": " + ", ".join(d["new_shops"][:6]) + (" …" if len(d["new_shops"]) > 6 else "")
+    lines = []
+    if d["new_species"] is not None:
+        lines.append(t("yr_new_species", n=d["new_species"]))
+    if d["new_shops"] is not None:
+        lines.append(t("yr_new_shops", n=len(d["new_shops"])))
+        if d["new_shops"]:
+            lines[-1] += ": " + ", ".join(d["new_shops"][:6]) + (" …" if len(d["new_shops"]) > 6 else "")
     for sp, shop, a, b, pct in d["drops"][:3]:
         lines.append(t("yr_drop", species=sp, shop=shop, a=_eur(a), b=_eur(b), p=pct))
-    lines.append(t("yr_codes", n=d["codes"]))
-    e.add_field(name=t("yr_h_market"), value="\n".join(lines)[:1020], inline=False)
+    if d["codes"] is not None:
+        lines.append(t("yr_codes", n=d["codes"]))
+    if lines:
+        e.add_field(name=t("yr_h_market"), value="\n".join(lines)[:1020], inline=False)
 
-    lines = [t("yr_keepers", n=YR.mask(d["keepers"])), t("yr_events", n=d["events"]),
-             t("yr_achievements", n=YR.mask(d["achievements"])),
-             t("yr_commands", n=YR.mask(d["commands"])), t("yr_notifications", n=YR.mask(d["notifications"]))]
-    e.add_field(name=t("yr_h_community"), value="\n".join(lines), inline=False)
+    lines = [t(k, n=(v if k == "yr_events" else YR.mask(v))) for k, v in (
+        ("yr_keepers", d["keepers"]), ("yr_events", d["events"]), ("yr_achievements", d["achievements"]),
+        ("yr_commands", d["commands"]), ("yr_notifications", d["notifications"])) if v is not None]
+    if lines:
+        e.add_field(name=t("yr_h_community"), value="\n".join(lines), inline=False)
     i = d.get("inat") or {}
     if i.get("obs"):
         lines = [t("yr_inat_line", obs=i["obs"], species=i["species"]),
@@ -184,17 +192,20 @@ class YearReviewCog(commands.Cog, name="YearReview"):
 
     @tasks.loop(time=dtime(hour=23, minute=0, tzinfo=BERLIN))
     async def new_year_post(self):
-        now = datetime.now(BERLIN)
-        if (now.month, now.day) != (12, 31):
-            return
-        done = await execute_db(self.bot, "SELECT 1 FROM year_review_posted WHERE year=?",
-                                (now.year,), fetch=True)
-        if done:
-            return
         try:
-            await self._post(now.year)
-        except Exception as e:
-            logger.error("❌ Jahresrückblick fehlgeschlagen: %s", e, exc_info=True)
+            now = datetime.now(BERLIN)
+            if (now.month, now.day) != (12, 31):
+                return
+            done = await execute_db(self.bot, "SELECT 1 FROM year_review_posted WHERE year=?",
+                                    (now.year,), fetch=True)
+            if done:
+                return
+            try:
+                await self._post(now.year)
+            except Exception as e:
+                logger.error("❌ Jahresrückblick fehlgeschlagen: %s", e, exc_info=True)
+        except Exception:
+            logger.error("❌ Schleife YearReviewCog.new_year_post fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @new_year_post.before_loop
     async def _before(self):

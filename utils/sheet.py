@@ -46,6 +46,22 @@ def _mark_sync(kind: str, ok: bool) -> None:
     SYNC_STATUS["ok" if ok else "fail"][kind] = _time.time()
 
 
+
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def safe_cell(v):
+    """Formel-Injection verhindern: Texte, die Sheets als Formel lesen würde (=, +, -, @),
+    bekommen ein führendes Apostroph – Sheets zeigt sie dann als reinen Text (OWASP CSV Injection).
+    Zahlen und leere Werte bleiben unverändert."""
+    if isinstance(v, str) and v.startswith(_FORMULA_START):
+        return "'" + v
+    return v
+
+
+def safe_row(row: list) -> list:
+    return [safe_cell(v) for v in row]
+
 class SheetCache:
     """
     Einmaliger get_all_values()-Aufruf pro Bot-Session.
@@ -95,18 +111,31 @@ class SheetCache:
 
     # ── Schreib-Operationen ───────────────────────────────────────────────────
     def append(self, row: list) -> int:
-        """Hängt Zeile an, gibt Zeilennummer zurück, aktualisiert Cache."""
-        self.ws.append_row(row, value_input_option="USER_ENTERED")
+        """Hängt Zeile an, gibt die ECHTE Zeilennummer zurück, aktualisiert Cache.
+
+        Die Nummer kommt aus der API-Antwort (updates.updatedRange, z. B. "'Tab'!A123:I123").
+        Wurden im Sheet von Hand Zeilen ergänzt, wäre die Cache-Länge falsch – das Tracking
+        zeigte dann auf eine fremde Zeile."""
+        resp = self.ws.append_row(safe_row(row), value_input_option="USER_ENTERED")
         padded = [str(v) if v is not None else "" for v in row]
         padded += [""] * max(0, 26 - len(padded))
+        real = _row_from_range(resp)
+        expected = len(self._rows) + 1
+        if real is not None and real != expected:
+            logger.warning(f"📄 Sheet: neue Zeile ist {real}, Cache erwartete {expected} – "
+                           f"Sheet wurde extern geändert, Cache wird angeglichen")
+            while len(self._rows) < real - 1:
+                self._rows.append([""] * 26)
+            if len(self._rows) >= real:
+                self._rows = self._rows[:real - 1]
         self._rows.append(padded)
-        return self.row_count
+        return real if real is not None else self.row_count
 
     def update(self, row_num: int, row: list) -> None:
         """Aktualisiert Spalten A–I und hält den Cache aktuell."""
         self.ws.update(
             range_name=f"A{row_num}:I{row_num}",
-            values=[row],
+            values=[safe_row(row)],
             value_input_option="USER_ENTERED",
         )
         if row_num <= len(self._rows):
@@ -120,6 +149,17 @@ class SheetCache:
         self.ws.batch_clear([f"A{row_num}:I{row_num}"])
         if 1 <= row_num <= len(self._rows):
             self._rows[row_num - 1] = [""] * 26
+
+
+def _row_from_range(resp) -> int | None:
+    """Zeilennummer aus einer values.append-Antwort (None, wenn nicht ermittelbar)."""
+    import re
+    try:
+        rng = (resp or {}).get("updates", {}).get("updatedRange", "")
+    except AttributeError:
+        return None
+    m = re.search(r"![A-Z]+(\d+)", rng or "")
+    return int(m.group(1)) if m else None
 
 
 # Singleton – wird von allen Cogs und Utils geteilt
@@ -311,17 +351,24 @@ async def sync_warnings_from_sheet(bot) -> int:
             data.setdefault(key, []).append(
                 {"level": level, "text": text, "shop": shop, "date": date}
             )
-        return data
+        return data, len(rows)
 
     try:
-        data = await bot.loop.run_in_executor(None, _read)
+        data, n_rows = await bot.loop.run_in_executor(None, _read)
     except Exception as e:
         logger.error(f"❌ sync_warnings: Sheet-Lesefehler: {e}")
         _mark_sync("warnings", False)
         return -1
+    global _WARNINGS, _WARNINGS_FUZZY
+    if not data and _WARNINGS and n_rows < 40:
+        # Tab kürzer als der Warnblock (Layout geändert/halb geladen) – bekannte
+        # Warnungen nicht still verwerfen
+        logger.error(f"❌ sync_warnings: 'Übersicht' hat nur {n_rows} Zeilen (Warnblock ab Zeile 40) "
+                     f"– alte Warnhinweise bleiben aktiv")
+        _mark_sync("warnings", False)
+        return -1
     _mark_sync("warnings", True)
 
-    global _WARNINGS, _WARNINGS_FUZZY
     _WARNINGS = data
     _WARNINGS_FUZZY = {_normalize_for_fuzzy(k): k for k in data if _normalize_for_fuzzy(k)}
     total = sum(len(v) for v in data.values())

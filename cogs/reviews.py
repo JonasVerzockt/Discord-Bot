@@ -30,7 +30,7 @@ Interne Helfer:
 import asyncio
 import logging
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from datetime import datetime, timezone, timedelta
 
 from config import REVIEW_CHANNEL_ID, SCAN_DAYS, ACCUMULATION_DELAY
@@ -45,8 +45,14 @@ from utils.shop import (
 )
 from utils.ai_parser import looks_like_review, parse_with_ai, build_row, delivery_days
 from utils.db import execute_db
+from utils.timez import BERLIN
 
 logger = logging.getLogger(__name__)
+
+
+def _day(message: discord.Message, fmt: str = "%d.%m.%Y") -> str:
+    """Bewertungsdatum in Berliner Zeit (bis 5.3.10: UTC – bestehende Zeilen bleiben so)."""
+    return message.created_at.astimezone(BERLIN).strftime(fmt)
 
 
 class RowMismatch(Exception):
@@ -98,7 +104,8 @@ class ReviewsCog(commands.Cog, name="Reviews"):
         Der Sheet-Schreibblock ist zusätzlich per Lock serialisiert (Cache-Konsistenz).
         """
         mid      = str(message.id)
-        date_str = message.created_at.strftime("%d.%m.%Y")
+        date_str = _day(message)
+        utc_str  = message.created_at.strftime("%d.%m.%Y")
         content  = combined_content or message.content
 
         shop   = clean_shop_name(shop_override or resolve_shop(content, message.guild))
@@ -119,7 +126,7 @@ class ReviewsCog(commands.Cog, name="Reviews"):
                     )
                     return
                 if not force:
-                    self._verify_row(existing_row, date_str, shop)
+                    self._verify_row(existing_row, date_str, shop, alt_date=utc_str)
                 await asyncio.to_thread(sheet.update, existing_row, row)
                 await self._store_delivery(mid, shop, days, message.created_at)
                 await self._store_author(message, shop, parsed.get("bewertung"))
@@ -132,7 +139,7 @@ class ReviewsCog(commands.Cog, name="Reviews"):
                 logger.info(f"➕ [{date_str}] {parsed['shop_name']} {parsed.get('bewertung')}/10")
 
     @staticmethod
-    def _verify_row(row_num: int, date_str: str, shop: str) -> None:
+    def _verify_row(row_num: int, date_str: str, shop: str, alt_date: str = "") -> None:
         """Vor dem Überschreiben: Passen Datum und Shop der Zeile noch zur Nachricht?
         Schützt davor, durch eine verrutschte Zuordnung fremde Zeilen zu überschreiben."""
         try:
@@ -141,7 +148,7 @@ class ReviewsCog(commands.Cog, name="Reviews"):
             raise RowMismatch(f"Zeile {row_num} existiert nicht")
         old_date = (old[0] if old else "").strip()
         old_shop = clean_shop_name(old[2] if len(old) > 2 else "")
-        if old_date and old_date != date_str:
+        if old_date and old_date not in (date_str, alt_date):
             raise RowMismatch(f"Zeile {row_num}: Datum {old_date} ≠ {date_str}")
         if old_shop and old_shop.casefold() != shop.casefold() \
                 and not is_plausible(old_shop, shop):
@@ -171,7 +178,7 @@ class ReviewsCog(commands.Cog, name="Reviews"):
                 "INSERT INTO review_delivery (message_id, shop, days, review_date) VALUES (?,?,?,?) "
                 "ON CONFLICT(message_id) DO UPDATE SET shop=excluded.shop, days=excluded.days, "
                 "review_date=excluded.review_date",
-                (mid, clean_shop_name(shop).lower(), days, created_at.strftime("%Y-%m-%d")),
+                (mid, clean_shop_name(shop).lower(), days, created_at.astimezone(BERLIN).strftime("%Y-%m-%d")),
                 commit=True)
         except Exception as e:
             logger.warning(f"Lieferzeit für {mid} nicht gespeichert: {e}")
@@ -188,7 +195,7 @@ class ReviewsCog(commands.Cog, name="Reviews"):
                 "INSERT INTO review_authors (message_id, user_id, review_date, shop, rating) "
                 "VALUES (?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET shop=excluded.shop, "
                 "rating=excluded.rating",
-                (str(message.id), str(message.author.id), message.created_at.strftime("%Y-%m-%d"),
+                (str(message.id), str(message.author.id), _day(message, "%Y-%m-%d"),
                  clean_shop_name(shop).lower(), r),
                 commit=True)
         except Exception as e:
@@ -198,7 +205,6 @@ class ReviewsCog(commands.Cog, name="Reviews"):
         """Einmal pro Start: Bewertungen seit 1.1. des laufenden Jahres, deren Verfasser
         noch fehlt, nachtragen. Ohne KI: Shop und Note aus der Tabellenzeile (falls
         zugeordnet), sonst Shop aus der Zeile „Shop:“."""
-        from utils.timez import BERLIN
         start = datetime.now(BERLIN).replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
         known = {r["message_id"] for r in await execute_db(
             self.bot, "SELECT message_id FROM review_authors", fetch=True) or []}
@@ -228,15 +234,29 @@ class ReviewsCog(commands.Cog, name="Reviews"):
         return added
 
     async def _mark_unresolvable(self, msg: discord.Message, e: UnresolvableShop) -> None:
-        add_to_csv(e.identifier, str(msg.id), msg.created_at.strftime("%d.%m.%Y"))
+        add_to_csv(e.identifier, str(msg.id), _day(msg))
         await set_pending(self.bot, str(msg.id), "unresolved_shop", e.identifier)
         await msg.add_reaction("🟡")
         logger.warning(f"🟡 Unaufgelöst: '{e.identifier}'")
 
     async def _mark_error(self, msg: discord.Message, e: Exception) -> None:
-        await set_pending(self.bot, str(msg.id), "parse_error")
-        await msg.add_reaction("🟡")
-        logger.error(f"🟡 Fehler {msg.id}: {e}")
+        logger.error(f"🟡 Fehler {msg.id}: {e}", exc_info=e)
+        try:
+            await set_pending(self.bot, str(msg.id), "parse_error")
+        except Exception:
+            logger.error(f"🟡 Fehler {msg.id} konnte nicht vorgemerkt werden", exc_info=True)
+        try:
+            await msg.add_reaction("🟡")
+        except Exception as re_:
+            logger.warning(f"🟡-Reaktion für {msg.id} nicht gesetzt: {re_}")
+
+    async def _react_ok(self, *msgs: discord.Message) -> None:
+        """🟢 setzen. Ein Fehler hier heißt NICHT, dass die Bewertung fehlt – nur loggen."""
+        for m in msgs:
+            try:
+                await m.add_reaction("🟢")
+            except Exception as e:
+                logger.warning(f"🟢-Reaktion für {m.id} nicht gesetzt (Bewertung ist gespeichert): {e}")
 
     async def _reconcile_scan(self, channel: discord.TextChannel) -> tuple[int, int]:
         """
@@ -271,7 +291,7 @@ class ReviewsCog(commands.Cog, name="Reviews"):
                             identifier, sheet_shop, msg.content, msg.guild):
                         await self._flag_check_shop(msg, identifier, sheet_shop, row_num)
                 continue
-            date_str = msg.created_at.strftime("%d.%m.%Y")
+            date_str = _day(msg)
             msgs_by_date.setdefault(date_str, []).append(msg)
 
         if not msgs_by_date:
@@ -391,17 +411,18 @@ class ReviewsCog(commands.Cog, name="Reviews"):
             )
 
         try:
-            await self._process(anchor, combined_content=combined)
-            await anchor.add_reaction("🟢")
-            for m in extra:
-                try:
-                    await m.add_reaction("🟢")
-                except Exception:
-                    pass
-        except UnresolvableShop as e:
-            await self._mark_unresolvable(anchor, e)
-        except Exception as e:
-            await self._mark_error(anchor, e)
+            try:
+                await self._process(anchor, combined_content=combined)
+            except UnresolvableShop as e:
+                await self._mark_unresolvable(anchor, e)
+                return
+            except Exception as e:
+                await self._mark_error(anchor, e)
+                return
+            await self._react_ok(anchor, *extra)
+        except Exception:
+            # Läuft als eigener Task – ohne das hier ginge jeder Fehler unbemerkt verloren
+            logger.error(f"Bewertung {anchor.id}: Nachbearbeitung fehlgeschlagen", exc_info=True)
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
@@ -410,17 +431,18 @@ class ReviewsCog(commands.Cog, name="Reviews"):
         if not looks_like_review(after.content) or before.content == after.content:
             return
 
-        mid = str(after.id)
         try:
             await self._process(after, is_edit=True)
-            await remove_pending(self.bot, mid)
-            await self._clean_react(after, "🟡", "🔴", add="🟢")
         except RowMismatch as e:
             await self._mark_mismatch(after, e)
+            return
         except UnresolvableShop as e:
             await self._mark_unresolvable(after, e)
+            return
         except Exception as e:
             await self._mark_error(after, e)
+            return
+        await self._after_ok(after)
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
@@ -447,12 +469,24 @@ class ReviewsCog(commands.Cog, name="Reviews"):
         reload_mapping()   # evtl. gerade in der CSV nachgetragen
         try:
             await self._process(message, is_edit=tracked, force=tracked)
-            await remove_pending(self.bot, mid)
-            await self._clean_react(message, "🟡", "🔴", add="🟢")
         except UnresolvableShop as e:
             await self._mark_unresolvable(message, e)
+            return
         except Exception as e:
             await self._mark_error(message, e)
+            return
+        await self._after_ok(message)
+
+    async def _after_ok(self, msg: discord.Message) -> None:
+        """Nach erfolgreichem Schreiben: 🟡-Vormerkung weg, Reaktionen auf 🟢."""
+        try:
+            await remove_pending(self.bot, str(msg.id))
+        except Exception:
+            logger.error(f"Vormerkung {msg.id} nicht entfernt (Bewertung ist gespeichert)", exc_info=True)
+        try:
+            await self._clean_react(msg, "🟡", "🔴", add="🟢")
+        except Exception as e:
+            logger.warning(f"🟢-Reaktion für {msg.id} nicht gesetzt (Bewertung ist gespeichert): {e}")
 
 
     # ── Loeschungen: Nachricht weg -> Sheet-Zeile leeren + DB bereinigen ─────────
@@ -483,15 +517,53 @@ class ReviewsCog(commands.Cog, name="Reviews"):
                             f"Loeschung {mid}: Zeile {row_num} ausserhalb des Sheets "
                             f"({sheet.row_count} Zeilen) – nur DB bereinigt"
                         )
-                    # Tracking nur entfernen, wenn das Sheet sauber ist (sonst spaeter erneut)
+                    # Tracking nur entfernen, wenn das Sheet sauber ist – sonst vormerken,
+                    # delete_retry_loop versucht es später erneut
                     if cleared:
                         await remove_tracking(self.bot, mid)
+                        await execute_db(self.bot, "DELETE FROM review_delete_retry WHERE message_id=?",
+                                         (mid,), commit=True)
+                    else:
+                        await execute_db(
+                            self.bot,
+                            "INSERT INTO review_delete_retry (message_id, tries) VALUES (?, 1) "
+                            "ON CONFLICT(message_id) DO UPDATE SET tries=tries+1, last_try=datetime('now')",
+                            (mid,), commit=True)
+                else:
+                    await execute_db(self.bot, "DELETE FROM review_delete_retry WHERE message_id=?",
+                                     (mid,), commit=True)
                 # Pending immer mitbereinigen (Nachricht war evtl. noch nicht im Sheet)
                 await remove_pending(self.bot, mid)
                 await execute_db(self.bot, "DELETE FROM review_delivery WHERE message_id=?",
                                  (mid,), commit=True)
                 await execute_db(self.bot, "DELETE FROM review_authors WHERE message_id=?",
                                  (mid,), commit=True)
+
+    @tasks.loop(minutes=15)
+    async def delete_retry_loop(self):
+        """Fehlgeschlagenes Leeren von Sheet-Zeilen gelöschter Bewertungen nachholen."""
+        try:
+            rows = await execute_db(self.bot, "SELECT message_id, tries FROM review_delete_retry",
+                                    fetch=True) or []
+            if not rows:
+                return
+            await self._handle_deletions([r["message_id"] for r in rows])
+            left = await execute_db(self.bot, "SELECT message_id, tries FROM review_delete_retry",
+                                    fetch=True) or []
+            for r in left:
+                if r["tries"] in (3, 10, 50):
+                    logger.error(f"🗑️  Sheet-Zeile der gelöschten Bewertung {r['message_id']} lässt sich "
+                                 f"seit {r['tries']} Versuchen nicht leeren – bitte Sheet prüfen")
+        except Exception:
+            logger.error("❌ Schleife Reviews.delete_retry_loop fehlgeschlagen – nächster Lauf folgt",
+                         exc_info=True)
+
+    @delete_retry_loop.before_loop
+    async def _before_retry(self):
+        await self.bot.wait_until_ready()
+
+    def cog_unload(self):
+        self.delete_retry_loop.cancel()
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
@@ -507,4 +579,6 @@ class ReviewsCog(commands.Cog, name="Reviews"):
 
 
 def setup(bot: discord.Bot) -> None:
-    bot.add_cog(ReviewsCog(bot))
+    cog = ReviewsCog(bot)
+    bot.add_cog(cog)
+    cog.delete_retry_loop.start()

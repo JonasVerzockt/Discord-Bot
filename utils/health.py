@@ -41,6 +41,15 @@ from config import (
 logger = logging.getLogger("cogs.board")   # Name wie vor dem Umbau (Log-Filter/-Auswertung)
 
 
+
+_ERR_TEXT = "Prüfung fehlgeschlagen (Details im Bot-Log)"
+
+
+def _err(e: Exception) -> str:
+    """Öffentliche Statusseite: keine rohen Fehlertexte (Pfade, SQL) zeigen – nur ins Log."""
+    logger.warning("Health-Check-Fehler: %s", e, exc_info=True)
+    return _ERR_TEXT
+
 def _file_age_seconds(path) -> float | None:
     """Alter der Datei in Sekunden (mtime) oder None, wenn sie fehlt/unlesbar ist."""
     try:
@@ -187,6 +196,10 @@ _BOT_JOBS = [
     ("Digest",        "weekly_digest",            "Wochen-Digest",                     False, "Versand nur montags"),
     ("Tasks",         "sync_shop_ratings",        "Shop-Bewertungen synchronisieren",  False, ""),
     ("Tasks",         "expire_old_notifications", "Alte Benachrichtigungen entfernen", False, ""),
+    ("Tasks", "retention_cleanup", "Aufbewahrungsfristen (alte Daten löschen)", False, ""),
+    ("Account", "delete_retry", "Fehlgeschlagene Konto-Löschungen nachholen", False, ""),
+    ("Reviews", "delete_retry_loop", "Sheet-Zeilen gelöschter Bewertungen nachholen", False, ""),
+    ("Notifications", "feedback_expiry_loop",     "Rückfragen 👍/🔄 ablaufen lassen",  False, ""),
     ("Tasks",         "optimize_db",              "DB-Optimierung (VACUUM)",           False, ""),
     ("Tasks",         "update_bot_status",        "Bot-Statusanzeige aktualisieren",   False, ""),
     ("CommandLog",    "flush_log",                "Command-Log schreiben",             False, ""),
@@ -238,7 +251,7 @@ def _pipeline_tile(bot) -> dict:
                 state = "warn"
         return dict(name=name, state=state, detail=detail)
     except Exception as e:
-        return dict(name=name, state="warn", detail=str(e)[:80])
+        return dict(name=name, state="warn", detail=_err(e))
 
 
 def _job_tile(bot, cog_name: str, attr: str, label: str, critical: bool, note: str = "") -> dict:
@@ -261,7 +274,7 @@ def _job_tile(bot, cog_name: str, attr: str, label: str, critical: bool, note: s
             detail += f" · {note}"
         return dict(name=label, state="ok", detail=detail)
     except Exception as e:
-        return dict(name=label, state="warn", detail=str(e)[:80])
+        return dict(name=label, state="warn", detail=_err(e))
 
 
 def _grabber_cron_tile() -> dict:
@@ -341,7 +354,7 @@ async def _ai_cost_tile(bot) -> dict:
             bot, "SELECT date, cost_usd FROM ai_chat_budget WHERE user_id=0 "
                  "AND date >= date('now', '-14 days')", fetch=True) or []
     except Exception as e:
-        return dict(name=name, state="off", detail=str(e)[:80])
+        return dict(name=name, state="off", detail=_err(e))
     cost = sum(r["cost_usd"] for r in rows if r["date"] == today)
     avg = sum(r["cost_usd"] for r in rows if r["date"] != today) / 14
     state, why = "ok", ""
@@ -393,17 +406,17 @@ async def _collect_health(bot, lang: str = "de"):
                 core.append(dict(name="Discord-Bot", state="ok" if ms < 500 else "warn",
                                  detail=f"online · {ms} ms Latenz"))
     except Exception as e:
-        core.append(dict(name="Discord-Bot", state="down", detail=str(e)[:80]))
+        core.append(dict(name="Discord-Bot", state="down", detail=_err(e)))
     try:
         await execute_db(bot, "SELECT 1", fetch=True)
         core.append(dict(name="Hauptdatenbank", state="ok", detail="erreichbar"))
     except Exception as e:
-        core.append(dict(name="Hauptdatenbank", state="down", detail=str(e)[:80]))
+        core.append(dict(name="Hauptdatenbank", state="down", detail=_err(e)))
     try:
         await board_query("SELECT 1")
         core.append(dict(name="Board-Datenbank", state="ok", detail="erreichbar"))
     except Exception as e:
-        core.append(dict(name="Board-Datenbank", state="down", detail=str(e)[:80]))
+        core.append(dict(name="Board-Datenbank", state="down", detail=_err(e)))
     core.append(dict(name="KI-Chat (Discord-Kanal)", state="ok" if AI_CHAT_PUBLIC else "off",
                      detail="aktiv" if AI_CHAT_PUBLIC else "deaktiviert"))
     chat_cog = bot is not None and "AiChatCog" in getattr(bot, "cogs", {})
@@ -420,7 +433,7 @@ async def _collect_health(bot, lang: str = "de"):
         from utils.backup import health_tile as _backup_tile
         jobs.append(_backup_tile())
     except Exception as e:
-        jobs.append(dict(name="Datenbank-Backup", state="warn", detail=str(e)[:80]))
+        jobs.append(dict(name="Datenbank-Backup", state="warn", detail=_err(e)))
 
     # ── Sektion 3: EXTERNE Cronjobs (laufen als Nutzer 'aam', nicht im Bot) ───
     cron = [

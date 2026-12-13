@@ -124,7 +124,8 @@ def rv(monkeypatch):
             bot.user = SimpleNamespace(id=1)
             await init_db(bot)
             from utils.db import execute_db
-            for t in ("review_tracking", "review_pending", "review_delivery", "review_authors"):
+            for t in ("review_tracking", "review_pending", "review_delivery", "review_authors",
+                      "review_delete_retry"):
                 await execute_db(bot, f"DELETE FROM {t}", commit=True)   # Test-DB, je Test frisch
             cog = R.ReviewsCog(bot)
             return await coro_fn(cog, bot)
@@ -336,3 +337,72 @@ def test_verify_row_rules():
             R.ReviewsCog._verify_row(9, "20.11.2026", "myrmeco.de")
     finally:
         R.sheet = orig
+
+
+# ── Paket 9: stille Fehler ───────────────────────────────────────────────────
+def test_green_reaction_failure_is_not_a_parse_error(rv):
+    m = FakeMsg(REVIEW)
+
+    async def boom(e):
+        raise RuntimeError("Discord 500")
+    m.add_reaction = boom
+
+    async def c(cog, bot):
+        await _send(cog, m)
+        return (await _db(bot, "SELECT * FROM review_pending WHERE message_id=?", str(m.id)),
+                await _db(bot, "SELECT sheet_row FROM review_tracking WHERE message_id=?", str(m.id)))
+    pending, tracked = rv.run(c)
+    assert pending == []                       # gespeichert ist gespeichert – kein 🟡
+    assert tracked and tracked[0]["sheet_row"] == 2
+
+
+def test_failed_sheet_delete_is_retried(rv):
+    m = FakeMsg(REVIEW)
+    orig = rv.sheet._ws.batch_clear
+    state = {"fail": True}
+
+    def flaky(ranges):
+        if state["fail"]:
+            raise RuntimeError("Sheets 503")
+        return orig(ranges)
+    rv.sheet._ws.batch_clear = flaky
+
+    async def c(cog, bot):
+        await _send(cog, m)
+        await cog.on_raw_message_delete(SimpleNamespace(channel_id=CH, message_id=m.id))
+        queued = await _db(bot, "SELECT tries FROM review_delete_retry WHERE message_id=?", str(m.id))
+        still = await _db(bot, "SELECT 1 FROM review_tracking WHERE message_id=?", str(m.id))
+        state["fail"] = False
+        await cog.delete_retry_loop.coro(cog)       # ein Lauf der Schleife
+        left = await _db(bot, "SELECT 1 FROM review_delete_retry")
+        gone = await _db(bot, "SELECT 1 FROM review_tracking WHERE message_id=?", str(m.id))
+        return queued, still, left, gone
+    queued, still, left, gone = rv.run(c)
+    assert queued == [{"tries": 1}] and still      # vorgemerkt, Zuordnung bleibt
+    assert left == [] and gone == []              # nachgeholt
+    assert rv.sheet.rows[1][0] == ""
+
+
+def test_review_date_is_berlin_time(rv):
+    late = datetime(2026, 11, 20, 23, 30, tzinfo=timezone.utc)     # Berlin: 21.11. 00:30
+    m = FakeMsg(REVIEW, created=late)
+
+    async def c(cog, bot):
+        await _send(cog, m)
+        return await _db(bot, "SELECT review_date FROM review_authors WHERE message_id=?", str(m.id))
+    rows = rv.run(c)
+    assert rv.ai[-1][2] == "21.11.2026"
+    assert rows[0]["review_date"] == "2026-11-21"
+
+
+def test_append_uses_real_row_from_api():
+    from utils.sheet import SheetCache
+    sh = SheetCache()
+
+    class WS:
+        def append_row(self, row, **kw):
+            return {"updates": {"updatedRange": "'Bewertungen'!A7:I7"}}
+    sh._ws = WS()
+    sh._rows = [list(HEADER), ["x"] * 9]          # Cache kennt 2 Zeilen, im Sheet sind es 6
+    assert sh.append(["a"] * 9) == 7
+    assert sh.row_count == 7 and sh.rows[6][0] == "a"

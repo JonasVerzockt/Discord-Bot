@@ -369,26 +369,29 @@ class InatTrackerCog(commands.Cog, name="InatTracker"):
         """Noch ungeprüfte Beobachtungen (z. B. API war down) nachholen und Reaktionen setzen.
         Läuft auch direkt nach dem Start. Gab es seit über 23 Stunden keinen erfolgreichen
         Abruf (oder noch nie), wird die Erreichbarkeit kurz geprüft (Health-Kachel)."""
-        age = I.last_ok_age_hours()
-        if age is None or age > 23:
-            await I.ping()
-        rows = await I.execute_db(self.bot, "SELECT obs_id, message_id, discord_id FROM inat_obs "
-                                            "WHERE checked_at IS NULL", fetch=True) or []
-        if not rows:
-            return
-        if not await I.update_obs(self.bot, [r["obs_id"] for r in rows]):
-            return
-        ch = self.bot.get_channel(INAT_CHANNEL_ID)
-        by_msg: dict = {}
-        for r in rows:
-            by_msg.setdefault(r["message_id"], []).append(r["obs_id"])
-        for mid, ids in by_msg.items():
-            try:
-                msg = await ch.fetch_message(int(mid))
-                await msg.remove_reaction("⏳", self.bot.user)
-                await self._react(msg, ids)
-            except Exception:
-                pass
+        try:
+            age = I.last_ok_age_hours()
+            if age is None or age > 23:
+                await I.ping()
+            rows = await I.execute_db(self.bot, "SELECT obs_id, message_id, discord_id FROM inat_obs "
+                                                "WHERE checked_at IS NULL", fetch=True) or []
+            if not rows:
+                return
+            if not await I.update_obs(self.bot, [r["obs_id"] for r in rows]):
+                return
+            ch = self.bot.get_channel(INAT_CHANNEL_ID)
+            by_msg: dict = {}
+            for r in rows:
+                by_msg.setdefault(r["message_id"], []).append(r["obs_id"])
+            for mid, ids in by_msg.items():
+                try:
+                    msg = await ch.fetch_message(int(mid))
+                    await msg.remove_reaction("⏳", self.bot.user)
+                    await self._react(msg, ids)
+                except Exception:
+                    pass
+        except Exception:
+            logger.error("❌ Schleife InatTrackerCog.hourly fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @hourly.before_loop
     async def _before_hourly(self):
@@ -396,24 +399,38 @@ class InatTrackerCog(commands.Cog, name="InatTracker"):
 
     @tasks.loop(time=dtime(hour=4, minute=17, tzinfo=BERLIN))
     async def daily(self):
-        """Bestimmungen der letzten 6 Monate aktualisieren; am 1. des Monats Treppchen posten."""
-        n = await I.refresh(self.bot, full=True)
-        logger.info("🐜 iNat: %s Beobachtungen aktualisiert", n)
-        now = datetime.now(BERLIN)
-        if now.day != 1:
-            return
-        month = now.strftime("%Y-%m")
-        done = await I.execute_db(self.bot, "SELECT 1 FROM inat_posted_months WHERE month=?", (month,), fetch=True)
-        ch = self.bot.get_channel(INAT_CHANNEL_ID)
-        if done or ch is None:
-            return
-        year = (now - timedelta(days=1)).year          # am 1. Januar: Endstand des Vorjahres
-        key = "inat_ranking_year_end" if now.month == 1 else "inat_ranking_monthly"
+        """Bestimmungen der letzten 6 Monate aktualisieren; am 1. des Monats Treppchen posten
+        (schlägt der Post fehl, wird er am 2. und 3. nachgeholt)."""
         try:
-            await self._post_ranking(ch, year, key)
-        finally:
+            n = await I.refresh(self.bot, full=True)
+            logger.info("🐜 iNat: %s Beobachtungen aktualisiert", n)
+        except Exception:
+            # Treppchen trotzdem versuchen – es nutzt dann den letzten Stand
+            logger.error("❌ iNat: Aktualisierung fehlgeschlagen – nächster Lauf folgt", exc_info=True)
+        try:
+            now = datetime.now(BERLIN)
+            if now.day > 3:
+                return
+            month = now.strftime("%Y-%m")
+            done = await I.execute_db(self.bot, "SELECT 1 FROM inat_posted_months WHERE month=?", (month,), fetch=True)
+            if done:
+                return
+            ch = self.bot.get_channel(INAT_CHANNEL_ID)
+            if ch is None:
+                logger.warning("🐜 iNat: Kanal %s nicht gefunden – Treppchen %s nicht gepostet",
+                               INAT_CHANNEL_ID, month)
+                return
+            year = (now.replace(day=1) - timedelta(days=1)).year   # im Januar: Endstand des Vorjahres
+            key = "inat_ranking_year_end" if now.month == 1 else "inat_ranking_monthly"
+            posted = await self._post_ranking(ch, year, key)
+            # Nur als erledigt merken, wenn gepostet wurde oder es nichts zu posten gab –
+            # bei einem Fehler (Exception) bleibt der Monat offen und wird nachgeholt.
             await I.execute_db(self.bot, "INSERT OR IGNORE INTO inat_posted_months(month) VALUES (?)",
                                (month,), commit=True)
+            if not posted:
+                logger.info("🐜 iNat: Treppchen %s – keine Einträge, nichts gepostet", month)
+        except Exception:
+            logger.error("❌ iNat: Treppchen-Post fehlgeschlagen – wird nachgeholt", exc_info=True)
 
     @daily.before_loop
     async def _before_daily(self):

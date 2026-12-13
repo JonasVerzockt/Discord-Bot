@@ -130,20 +130,15 @@ def _species_diff_sync(current: set) -> list:
             )
             conn.commit()
             return []
-        new = sorted(current - known)
-        if new:
-            cur.executemany(
-                "INSERT OR IGNORE INTO known_species (species) VALUES (?)",
-                [(s,) for s in new],
-            )
-            conn.commit()
-        return new
+        # Neuheiten erst NACH dem Versand merken (_remember_sync) – sonst wären sie
+        # bei einem Versandfehler für immer weg
+        return sorted(current - known)
     finally:
         conn.close()
 
 
 def _shops_diff_sync(current: dict) -> list:
-    """Neue Shops (nach shop_id) gegenüber known_shops. Erster Lauf: nur befüllen."""
+    """IDs neuer Shops (nach shop_id) gegenüber known_shops. Erster Lauf: nur befüllen."""
     conn = sqlite3.connect(DB_FILE)
     try:
         cur = conn.cursor()
@@ -156,14 +151,20 @@ def _shops_diff_sync(current: dict) -> list:
             )
             conn.commit()
             return []
-        new_ids = [sid for sid in current if sid not in known]
-        if new_ids:
-            cur.executemany(
-                "INSERT OR IGNORE INTO known_shops (shop_id, name) VALUES (?, ?)",
-                [(sid, current[sid]) for sid in new_ids],
-            )
-            conn.commit()
-        return [current[sid] for sid in new_ids]
+        return [sid for sid in current if sid not in known]
+    finally:
+        conn.close()
+
+
+def _remember_sync(species: list, shops: dict) -> None:
+    """Gemeldete Neuheiten als bekannt speichern (nach erfolgreichem Versand)."""
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        conn.executemany("INSERT OR IGNORE INTO known_species (species) VALUES (?)",
+                         [(s,) for s in species])
+        conn.executemany("INSERT OR IGNORE INTO known_shops (shop_id, name) VALUES (?, ?)",
+                         list(shops.items()))
+        conn.commit()
     finally:
         conn.close()
 
@@ -281,12 +282,15 @@ class DigestCog(commands.Cog, name="Digest"):
     @tasks.loop(time=dtime(hour=9, minute=0, tzinfo=BERLIN))
     async def weekly_digest(self):
         # tasks.loop(time=…) feuert täglich – wir handeln nur montags.
-        if datetime.now(BERLIN).weekday() != 0:
-            return
         try:
-            await self._run_digest()
-        except Exception as e:
-            logger.error("❌ weekly_digest error: %s", e, exc_info=True)
+            if datetime.now(BERLIN).weekday() != 0:
+                return
+            try:
+                await self._run_digest()
+            except Exception as e:
+                logger.error("❌ weekly_digest error: %s", e, exc_info=True)
+        except Exception:
+            logger.error("❌ Schleife DigestCog.weekly_digest fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     @weekly_digest.before_loop
     async def before_weekly_digest(self):
@@ -331,13 +335,15 @@ class DigestCog(commands.Cog, name="Digest"):
 
         drops       = await asyncio.to_thread(_price_drops_sync, pid_info, 10)
         new_species = await asyncio.to_thread(_species_diff_sync, cur_species)
-        new_shops   = await asyncio.to_thread(_shops_diff_sync, cur_shops)
+        new_shop_ids = {sid: cur_shops[sid] for sid in await asyncio.to_thread(_shops_diff_sync, cur_shops)}
+        new_shops   = list(new_shop_ids.values())
 
         logger.info(
             "📰 Digest: %d Abonnenten, %d Preisstürze, %d neue Arten, %d neue Shops",
             len(subs), len(drops), len(new_species), len(new_shops),
         )
 
+        sent = 0
         for row in subs:
             uid = row["user_id"]
             try:
@@ -348,10 +354,17 @@ class DigestCog(commands.Cog, name="Digest"):
                     await user.send(embed=discord.Embed(description=chunk, color=EMBED_COLOR))
                     if i < len(chunks) - 1:
                         await asyncio.sleep(0.7)   # kleine Pause gegen DM-Rate-Limits
+                sent += 1
             except discord.Forbidden:
                 logger.info("📪 Digest: DMs für User %s gesperrt – übersprungen", uid)
             except Exception as e:
                 logger.warning("⚠️ Digest an %s fehlgeschlagen: %s", uid, e)
+
+        if new_species or new_shop_ids:
+            if sent:
+                await asyncio.to_thread(_remember_sync, new_species, new_shop_ids)
+            else:
+                logger.warning("📰 Digest: an niemanden zugestellt – Neuheiten bleiben für nächste Woche offen")
 
     def _build_chunks(self, lang: str, drops: list, new_species: list, new_shops: list,
                       species_link: dict | None = None) -> list:

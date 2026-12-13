@@ -278,8 +278,10 @@ def _load_shops_json() -> dict:
             with open(SHOPS_DATA_FILE, encoding="utf-8") as f:
                 raw = json.load(f)
         except Exception as e:
-            logger.error(f"❌ Fehler beim Laden von shops_data.json: {e}")
-            return {}
+            # z. B. halb geschriebene Datei – letzten guten Stand weiter nutzen
+            logger.error(f"❌ Fehler beim Laden von shops_data.json: {e}"
+                         + (" – nutze letzten Stand" if _shops_cache["data"] else ""))
+            return _shops_cache["data"] or {}
 
         if isinstance(raw, dict):
             result = {k: v for k, v in raw.items() if k != "_meta" and isinstance(v, dict)}
@@ -288,6 +290,12 @@ def _load_shops_json() -> dict:
             for shop in raw:
                 if isinstance(shop, dict) and "id" in shop:
                     result[str(shop["id"])] = shop
+
+        if not result:
+            # Leere Datei ist ein Fehler (Grabber-Lauf kaputt), kein „es gibt keine Shops“
+            logger.error("❌ shops_data.json enthält keine Shops (%d Bytes)"
+                         + (" – nutze letzten Stand" if _shops_cache["data"] else ""), st.st_size)
+            return _shops_cache["data"] or {}
 
         _shops_cache["key"] = key
         _shops_cache["data"] = result
@@ -427,7 +435,7 @@ async def check_availability_for_species(
             continue
 
         if ch_mode:
-            if ch_shops and shop_id_str not in ch_shops:
+            if shop_id_str not in (ch_shops or set()):   # leere CH-Liste = kein Shop, nicht alle
                 continue
         else:
             if shop_info.get("country", "").lower() not in region_set:

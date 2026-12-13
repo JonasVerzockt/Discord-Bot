@@ -29,12 +29,13 @@ Interne Helfer:
   handle_dm_failure()           - Fallback auf Server-Kanal wenn DM blockiert
 """
 import asyncio
+import json
 import logging
 from datetime import timedelta
 from utils.timez import utc_naive
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from utils.db import execute_db, execute_many
 from utils.localization import l10n, get_user_lang
@@ -94,6 +95,10 @@ class TrackFromAlertView(discord.ui.View):
         await interaction.followup.send(l10n.get("pt_select_shop", self.lang), view=view)
 
 
+_THUMBS, _AGAIN = "\U0001f44d", "\U0001f504"
+_FEEDBACK_HOURS = 48
+
+
 class NotificationsCog(commands.Cog, name="Notifications"):
 
     def __init__(self, bot: discord.Bot):
@@ -101,6 +106,9 @@ class NotificationsCog(commands.Cog, name="Notifications"):
         self._feedback_tasks: set = set()       # laufende 👍/🔄-Rückfragen (bis 48 h)
         self._fail_count: dict = {}             # (user, Art, Regionen) → Fehler in Folge
         self._dm_blocked_ping: dict = {}        # (user, Art, Regionen) → letzter Hinweis im Server
+
+    def cog_unload(self):
+        self.feedback_expiry_loop.cancel()
 
     def _spawn_feedback(self, *args) -> None:
         """Rückfrage im Hintergrund: sonst wartet der 5-Minuten-Check bis zu 48 h auf
@@ -155,7 +163,7 @@ class NotificationsCog(commands.Cog, name="Notifications"):
             lang      = await get_user_lang(self.bot, user_id, server_id)
 
             if ch_mode:
-                ch_rows = await execute_db(self.bot, "SELECT shop_id FROM ch_delivery_shops", fetch=True)
+                ch_rows = await execute_db(self.bot, "SELECT shop_id FROM ch_delivery_shops WHERE approved=1", fetch=True)
                 ch_shops    = {str(r["shop_id"]) for r in ch_rows}
                 shop_data   = await load_shop_data(self.bot)
                 auto_ch     = {sid for sid, sd in shop_data.items() if sd.get("country", "").lower() == "ch"}
@@ -345,64 +353,146 @@ class NotificationsCog(commands.Cog, name="Notifications"):
         lang      = await get_user_lang(self.bot, user_id, server_id)
 
         question = await user.send(l10n.get("feedback_question", lang))
-        await question.add_reaction("\U0001f44d")
-        await question.add_reaction("\U0001f504")
+        await question.add_reaction(_THUMBS)
+        await question.add_reaction(_AGAIN)
 
-        pending_until = utc_naive() + timedelta(hours=48)
+        pending_until = (utc_naive() + timedelta(hours=_FEEDBACK_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
         await execute_db(
             self.bot,
             """UPDATE notifications SET status='pending_feedback', pending_feedback_until=?
                WHERE user_id=? AND species=? AND regions=? AND status='completed'""",
-            (pending_until.strftime("%Y-%m-%d %H:%M:%S"), user_id, species, regions),
+            (pending_until, user_id, species, regions),
+            commit=True,
+        )
+        # In der DB statt im Speicher: die Reaktion zählt auch nach einem Neustart (Auto-Deploy)
+        await execute_db(
+            self.bot,
+            "INSERT OR REPLACE INTO notification_feedback "
+            "(message_id, user_id, species, regions, product_ids, lang, expires_at) VALUES (?,?,?,?,?,?,?)",
+            (str(question.id), str(user_id), species, regions, json.dumps(sorted(map(str, species_ids))),
+             lang, pending_until),
             commit=True,
         )
 
-        def check(reaction, reactor):
-            return (
-                reactor.id == int(user_id)
-                and reaction.message.id == question.id
-                and str(reaction.emoji) in ["\U0001f44d", "\U0001f504"]
+    async def _claim_feedback(self, message_id) -> dict | None:
+        """Rückfrage genau einmal übernehmen (Reaktion und Ablauf können gleichzeitig kommen)."""
+        rows = await execute_db(self.bot, "SELECT * FROM notification_feedback WHERE message_id=?",
+                                (str(message_id),), fetch=True)
+        if not rows:
+            return None
+        n = await execute_db(self.bot, "DELETE FROM notification_feedback WHERE message_id=?",
+                             (str(message_id),), commit=True)
+        return dict(rows[0]) if n else None
+
+    async def _feedback_user(self, user_id: str):
+        user = self.bot.get_user(int(user_id))
+        return user or await self.bot.fetch_user(int(user_id))
+
+    async def handle_feedback_reaction(self, message_id, reactor_id, emoji: str) -> bool:
+        """👍 = Suche erledigt (gesehene Produkte der Art zurücksetzen), 🔄 = weiter benachrichtigen."""
+        if emoji not in (_THUMBS, _AGAIN):
+            return False
+        rows = await execute_db(self.bot, "SELECT user_id FROM notification_feedback WHERE message_id=?",
+                                (str(message_id),), fetch=True)
+        if not rows or rows[0]["user_id"] != str(reactor_id):
+            return False                                     # fremde Nachricht oder fremde Person
+        fb = await self._claim_feedback(message_id)
+        if not fb:
+            return False
+        uid, species, regions, lang = fb["user_id"], fb["species"], fb["regions"], fb["lang"] or "en"
+        if emoji == _THUMBS:
+            await execute_many(
+                self.bot, "DELETE FROM user_seen_products WHERE user_id=? AND product_id=?",
+                [(uid, pid) for pid in json.loads(fb["product_ids"] or "[]")],
             )
-        try:
-            reaction, _ = await self.bot.wait_for("reaction_add", timeout=48 * 3600, check=check)
-            if str(reaction.emoji) == "\U0001f44d":
-                # Nur die gesehenen Produkte DIESER Art zurücksetzen – nicht die
-                # anderer aktiver Benachrichtigungen des Users.
-                await execute_many(
-                    self.bot,
-                    "DELETE FROM user_seen_products WHERE user_id=? AND product_id=?",
-                    [(user_id, pid) for pid in species_ids],
-                )
-                await execute_db(
-                    self.bot,
-                    """UPDATE notifications SET status='completed', pending_feedback_until=NULL
-                       WHERE user_id=? AND species=? AND regions=?""",
-                    (user_id, species, regions), commit=True,
-                )
-                await user.send(l10n.get("feedback_positive_ack", lang))
-                try:
-                    await check_and_grant(self.bot, user, lang)
-                except Exception:
-                    pass
-            else:
-                await execute_db(
-                    self.bot,
-                    """UPDATE notifications SET status='active', pending_feedback_until=NULL
-                       WHERE user_id=? AND species=? AND regions=?""",
-                    (user_id, species, regions), commit=True,
-                )
-                await user.send(l10n.get("feedback_continue_ack", lang))
-        except asyncio.TimeoutError:
             await execute_db(
                 self.bot,
-                """UPDATE notifications SET status='expired', pending_feedback_until=NULL
+                """UPDATE notifications SET status='completed', pending_feedback_until=NULL
                    WHERE user_id=? AND species=? AND regions=?""",
-                (user_id, species, regions), commit=True,
+                (uid, species, regions), commit=True,
             )
+            key = "feedback_positive_ack"
+        else:
+            await execute_db(
+                self.bot,
+                """UPDATE notifications SET status='active', pending_feedback_until=NULL
+                   WHERE user_id=? AND species=? AND regions=?""",
+                (uid, species, regions), commit=True,
+            )
+            key = "feedback_continue_ack"
+        try:
+            user = await self._feedback_user(uid)
+            await user.send(l10n.get(key, lang))
+            if emoji == _THUMBS:
+                try:
+                    await check_and_grant(self.bot, user, lang)
+                except Exception as e:
+                    logger.warning("⚠️ Erfolge nach 👍 nicht geprüft (%s): %s", uid, e)
+        except Exception as e:
+            logger.warning("⚠️ Bestätigung der Rückfrage an %s nicht zugestellt: %s", uid, e)
+        return True
+
+    async def expire_feedback(self) -> int:
+        """Rückfragen ohne Antwort nach 48 h ablaufen lassen. Auch Altfälle von vor dem Update
+        (Status „pending_feedback“ ohne gespeicherte Rückfrage) laufen hier aus."""
+        now = utc_naive().strftime("%Y-%m-%d %H:%M:%S")
+        due = await execute_db(self.bot, "SELECT message_id FROM notification_feedback WHERE expires_at <= ?",
+                               (now,), fetch=True) or []
+        items = []
+        for r in due:
+            fb = await self._claim_feedback(r["message_id"])
+            if fb:
+                items.append((fb["user_id"], fb["species"], fb["regions"], fb["lang"]))
+        legacy = await execute_db(
+            self.bot,
+            "SELECT n.user_id, n.species, n.regions FROM notifications n WHERE n.status='pending_feedback' "
+            "AND (n.pending_feedback_until IS NULL OR n.pending_feedback_until <= ?) AND NOT EXISTS "
+            "(SELECT 1 FROM notification_feedback f WHERE f.user_id=n.user_id AND f.species=n.species "
+            "AND f.regions=n.regions)", (now,), fetch=True) or []
+        items += [(r["user_id"], r["species"], r["regions"], None) for r in legacy]
+        n = 0
+        for uid, species, regions, lang in items:
+            changed = await execute_db(
+                self.bot,
+                """UPDATE notifications SET status='expired', pending_feedback_until=NULL
+                   WHERE user_id=? AND species=? AND regions=? AND status='pending_feedback'""",
+                (uid, species, regions), commit=True,
+            )
+            if not changed:
+                continue                                     # im Board schon zurückgesetzt o. Ä.
+            n += 1
             try:
+                lang = lang or await get_user_lang(self.bot, uid, None)
+                user = await self._feedback_user(uid)
                 await user.send(l10n.get("feedback_timeout", lang, species=species, regions=regions))
-            except Exception:
-                pass
+            except Exception as e:
+                logger.info("Ablauf-Hinweis der Rückfrage an %s nicht zugestellt: %s", uid, e)
+        return n
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload):
+        if payload.guild_id is not None:
+            return                                           # Rückfragen gibt es nur per PN
+        me = getattr(self.bot, "user", None)
+        if me is not None and payload.user_id == me.id:
+            return
+        try:
+            await self.handle_feedback_reaction(payload.message_id, payload.user_id, str(payload.emoji))
+        except Exception as e:
+            logger.error("❌ Reaktion auf Rückfrage %s nicht verarbeitet: %s", payload.message_id, e, exc_info=True)
+
+    @tasks.loop(minutes=30)
+    async def feedback_expiry_loop(self):
+        try:
+            n = await self.expire_feedback()
+            if n:
+                logger.info("⏳ %d Rückfrage(n) ohne Antwort abgelaufen", n)
+        except Exception as e:
+            logger.error("❌ Ablauf der Rückfragen fehlgeschlagen: %s", e, exc_info=True)
+
+    @feedback_expiry_loop.before_loop
+    async def _before_expiry(self):
+        await self.bot.wait_until_ready()
 
     # ── Slash Commands ────────────────────────────────────────────────────────
 
@@ -666,4 +756,6 @@ class NotificationsCog(commands.Cog, name="Notifications"):
 
 
 def setup(bot: discord.Bot):
-    bot.add_cog(NotificationsCog(bot))
+    cog = NotificationsCog(bot)
+    bot.add_cog(cog)
+    cog.feedback_expiry_loop.start()        # hier statt in __init__: Tests bauen den Cog ohne laufenden Bot

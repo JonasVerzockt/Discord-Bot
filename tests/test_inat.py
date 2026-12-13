@@ -41,7 +41,7 @@ class FakeAPI:
         self.users = {"jonas": {"id": 5001, "login": "Jonas", "bio": ""},
                       "fremd": {"id": 5002, "login": "fremd", "bio": ""}}
 
-    async def get(self, path, params, base=I.API):
+    async def get(self, path, params, base=I.API, not_found_ok=False):
         if self.down:
             return None
         if path == "/observations":

@@ -23,6 +23,7 @@ cogs/account.py – „Mein Konto“: Grundlagen auf der Bot-Seite.
 
 Die Seite selbst liegt in cogs/board.py (/konto), die Daten in utils/account.py.
 """
+import asyncio
 import logging
 from datetime import time as dtime
 
@@ -44,17 +45,24 @@ class AccountCog(commands.Cog, name="Account"):
         A.install_dm_hook(bot)
         self._ready_task = bot.loop.create_task(self._init())
         self.prune.start()
+        self.delete_retry.start()
 
     def cog_unload(self):
         self.prune.cancel()
+        self.delete_retry.cancel()
 
     async def _init(self):
         await self.bot.wait_until_ready()
-        try:
-            n = await A.load_prefs(self.bot)
-            logger.info("👤 Konto-Einstellungen geladen: %d", n)
-        except Exception as e:
-            logger.warning("👤 Konto-Einstellungen nicht geladen: %s", e)
+        delay = 5
+        while True:                       # ohne geladene Einstellungen keine Schreibzugriffe
+            try:
+                n = await A.load_prefs(self.bot)
+                logger.info("👤 Konto-Einstellungen geladen: %d", n)
+                return
+            except Exception as e:
+                logger.error("👤 Konto-Einstellungen nicht geladen, neuer Versuch in %d s: %s", delay, e)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 300)
 
     @tasks.loop(time=dtime(hour=3, minute=41, tzinfo=BERLIN))
     async def prune(self):
@@ -65,6 +73,18 @@ class AccountCog(commands.Cog, name="Account"):
 
     @prune.before_loop
     async def _before_prune(self):
+        await self.bot.wait_until_ready()
+
+    @tasks.loop(minutes=30)
+    async def delete_retry(self):
+        """Fehlgeschlagene Löschungen aus „Mein Konto“ automatisch nachholen."""
+        try:
+            await A.retry_pending_deletes(self.bot)
+        except Exception:
+            logger.error("👤 Lösch-Nachlauf fehlgeschlagen", exc_info=True)
+
+    @delete_retry.before_loop
+    async def _before_delete_retry(self):
         await self.bot.wait_until_ready()
 
     @discord.slash_command(

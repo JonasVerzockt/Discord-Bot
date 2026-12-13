@@ -259,6 +259,26 @@ def test_model_levels():
     assert hot == 3 and cold == 0
 
 
+@pytest.mark.filterwarnings("ignore:Mean of empty slice")
+def test_season_only_model_capped_at_good():
+    """#52: bringt das Wetter laut Güteprüfung nichts, gibt es kein „sehr gut“."""
+    X = [[0, t] + [None] * 14 for t in range(10, 31)]
+    y = [1 if t >= 22 else 0 for t in range(10, 31)]
+    m = F._fit([[x[0]] + x[1:] for x in X], y, lam=0.1)
+
+    def mod(auc, season, peak):
+        ev = {} if season is None else {"auc_season": season, "auc_peak": peak}
+        return {"kind": "model", "auc": auc,
+                "params": {**m, "curve": [1.0] * 54, "levels": [0.3, 0.6, 0.9], "eval": ev}}
+    hot = {"temp": 29}
+    assert F.score(mod(0.90, 0.80, 0.80), hot, 27, 0)[1] == 3          # Wetter hilft
+    assert F.score(mod(0.90, 0.89, 0.80), hot, 27, 0)[1] == 2          # kaum besser als Jahreszeit
+    assert F.score(mod(0.90, 0.80, 0.60), hot, 27, 0)[1] == 2          # in der Flugzeit fast Zufall
+    assert F.score(mod(0.90, None, None), hot, 27, 0)[1] == 3          # alte Modelle: unverändert
+    assert F.weather_ok(mod(0.90, 0.88, 0.70)) is True                 # Grenze 0,02 genau erreicht
+    assert F.weather_ok(mod(0.90, 0.80, 0.60)) is False
+
+
 def test_flight_window():
     par = {"h": [16, 19], "t": [18, None, 24]}
     hrs = {h: (24.0, 0.0, 10) for h in range(10, 22)}

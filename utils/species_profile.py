@@ -58,19 +58,26 @@ _inflight: dict[str, asyncio.Task] = {}
 
 
 # ── Cache ─────────────────────────────────────────────────────────────────────
+_mem: dict | None = None          # Datei nur einmal lesen, danach Arbeitsspeicher
+
+
 def _load_cache() -> dict:
-    try:
-        return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    global _mem
+    if _mem is None:
+        try:
+            _mem = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _mem = {}
+    return _mem
 
 
 def _save(key: str, entry: dict) -> None:
     with _lock:
         data = _load_cache()
         data[key] = entry
+        payload = json.dumps(data, ensure_ascii=False, indent=1)
         tmp = CACHE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.write_text(payload, encoding="utf-8")
         tmp.replace(CACHE_FILE)
 
 
@@ -178,7 +185,7 @@ async def _fetch(name: str) -> dict:
         except Exception as e:
             logger.info("🌍 GBIF für %s: %s", name, e)
     entry["ok"] = bool(entry["wiki"] or entry["gbif"])
-    _save(name.lower(), entry)
+    await asyncio.to_thread(_save, name.lower(), entry)
     logger.info("🐜 Steckbrief %s: Wikipedia %s, GBIF %s", name,
                 ",".join(entry["wiki"]) or "–", "ja" if entry["gbif"] else "–")
     return entry

@@ -64,13 +64,15 @@ def _now() -> str:
 
 
 # ── API ───────────────────────────────────────────────────────────────────────
-async def _get(path: str, params: dict, base: str = API) -> dict | None:
-    """GET auf die iNat-API. None bei Netzwerk-/Serverfehler (später erneut versuchen)."""
+async def _get(path: str, params: dict, base: str = API, not_found_ok: bool = False) -> dict | None:
+    """GET auf die iNat-API. None bei Netzwerk-/Serverfehler (später erneut versuchen).
+    404 = „gibt es nicht“ nur bei Einzelabrufen (not_found_ok). Bei Sammelabfragen hieße
+    ein leeres Ergebnis sonst „alle Beobachtungen gelöscht“ – dort ist 404 ein Fehler."""
     try:
         async with aiohttp.ClientSession(headers=UA) as s:
             async with s.get(f"{base}{path}", params=params,
                              timeout=aiohttp.ClientTimeout(total=20)) as r:
-                if r.status == 404:
+                if r.status == 404 and not_found_ok:
                     API_STATUS["ok_at"] = _now()
                     return {"results": []}
                 if r.status != 200:
@@ -142,7 +144,7 @@ async def find_user(login: str) -> dict | None:
         return None
     for u in d.get("results") or []:
         if (u.get("login") or "").lower() == login.lower():
-            d2 = await _get(f"/users/{u['id']}", {"fields": "id,login,name,description"}, base=API_V2)
+            d2 = await _get(f"/users/{u['id']}", {"fields": "id,login,name,description"}, base=API_V2, not_found_ok=True)
             if d2 is None:
                 return None                       # v2 nicht erreichbar → später erneut prüfen
             desc = ((d2.get("results") or [{}])[0]).get("description")

@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS review_pending (
 CREATE TABLE IF NOT EXISTS ch_delivery_shops (
     shop_id   TEXT PRIMARY KEY,
     added_by  TEXT,
-    added_at  TEXT DEFAULT (datetime('now'))
+    added_at  TEXT DEFAULT (datetime('now')),
+    approved  INTEGER NOT NULL DEFAULT 1        -- 0 = Vorschlag wartet auf Admin-Freigabe
 );
 
 -- Preis-Tracking: User -> beobachtete Produkte
@@ -799,3 +800,50 @@ CREATE INDEX IF NOT EXISTS idx_map_event_rsvp_user    ON map_event_rsvp (user_id
 CREATE INDEX IF NOT EXISTS idx_offer_keywords_user    ON offer_keywords (user_id);
 CREATE INDEX IF NOT EXISTS idx_discount_codes_author  ON discount_codes (author);
 CREATE INDEX IF NOT EXISTS idx_ai_chat_budget_user    ON ai_chat_budget (user_id);
+
+-- Offene 👍/🔄-Rückfragen nach einer Verfügbarkeits-PN (überstehen Neustarts; Reaktion über die Nachrichten-ID)
+CREATE TABLE IF NOT EXISTS notification_feedback (
+    message_id  TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL,
+    species     TEXT NOT NULL,
+    regions     TEXT NOT NULL,
+    product_ids TEXT NOT NULL DEFAULT '[]',   -- JSON: gesehene Produkte dieser Art (👍 setzt sie zurück)
+    lang        TEXT,
+    expires_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notif_feedback_user ON notification_feedback (user_id);
+
+-- Konto-Löschung, die nicht sofort geklappt hat: wird automatisch erneut versucht
+CREATE TABLE IF NOT EXISTS account_delete_retry (
+    user_id   TEXT NOT NULL,
+    area      TEXT NOT NULL,
+    attempts  INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, area)
+);
+
+-- Zusammenfassung alter Befehls-Ereignisse (user_events > 365 Tage werden hier hineingerechnet
+-- und dann gelöscht – Erfolge/Zähler bleiben so erhalten, die Einzelzeilen nicht)
+CREATE TABLE IF NOT EXISTS user_event_summary (
+    user_id       TEXT PRIMARY KEY,
+    cmd_total     INTEGER NOT NULL DEFAULT 0,
+    days          INTEGER NOT NULL DEFAULT 0,
+    max_per_day   INTEGER NOT NULL DEFAULT 0,
+    cmds          TEXT    NOT NULL DEFAULT '',   -- kommagetrennte Befehlsnamen
+    night         INTEGER NOT NULL DEFAULT 0,
+    early         INTEGER NOT NULL DEFAULT 0,
+    target_hit    INTEGER NOT NULL DEFAULT 0,
+    updated_at    TEXT    NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_user_events_user_event ON user_events (user_id, event);
+CREATE INDEX IF NOT EXISTS idx_user_events_ts         ON user_events (ts);
+CREATE INDEX IF NOT EXISTS idx_swarm_reports_author   ON swarm_reports (author_id, posted_at);
+CREATE INDEX IF NOT EXISTS idx_swarm_reports_posted   ON swarm_reports (posted_at);
+
+-- Gelöschte Bewertungen, deren Sheet-Zeile noch nicht geleert werden konnte (Reviews.delete_retry_loop)
+CREATE TABLE IF NOT EXISTS review_delete_retry (
+    message_id TEXT PRIMARY KEY,
+    tries      INTEGER NOT NULL DEFAULT 1,
+    last_try   TEXT    NOT NULL DEFAULT (datetime('now'))
+);

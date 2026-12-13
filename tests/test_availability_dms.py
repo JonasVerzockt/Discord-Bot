@@ -131,6 +131,14 @@ def nt():
             cog = NotificationsCog(bot)
             results = [await cog.trigger_availability_check(UID, species, regions) for _ in range(rounds)]
             await cog._drain_feedback()                                      # Rückfrage läuft im Hintergrund
+            if answer is None:                                               # 48 h ohne Antwort
+                await execute_db(bot, "UPDATE notification_feedback SET expires_at='2000-01-01 00:00:00'",
+                                 commit=True)
+                await cog.expire_feedback()
+            else:
+                assert not await cog.handle_feedback_reaction(7700, 1, answer)   # fremde Reaktion zählt nicht
+                await cog.handle_feedback_reaction(7700, int(UID), answer)
+            await execute_db(bot, "DELETE FROM notification_feedback", commit=True)
             st = await execute_db(bot, "SELECT status FROM notifications WHERE user_id=?", (UID,), fetch=True)
             sn = await execute_db(bot, "SELECT product_id FROM user_seen_products WHERE user_id=? ORDER BY product_id",
                                   (UID,), fetch=True)
@@ -226,39 +234,61 @@ def test_transient_errors_not_failed_immediately(nt, monkeypatch):
     assert r.status == "failed"
 
 
-def test_feedback_does_not_block_check(nt, monkeypatch):
-    """Die Rückfrage wartet bis zu 48 h – der Check muss trotzdem sofort zurückkehren."""
+def test_feedback_survives_restart():
+    """Die Rückfrage blockiert den Check nicht und gilt auch nach einem Neustart (neuer Cog)."""
     import cogs.notifications as N
 
     async def go():
         from utils.db import init_db, execute_db
         user = FakeUser(False)
-        bot = NBot(asyncio.get_running_loop(), user, "🔄")
-        waiting = asyncio.Event()
-
-        async def slow_wait(event, timeout=None, check=None):
-            await waiting.wait()
-            return SimpleNamespace(emoji="🔄", message=SimpleNamespace(id=7700)), None
-        bot.wait_for = slow_wait
+        bot = NBot(asyncio.get_running_loop(), user, "👍")
+        bot.get_user = lambda uid: user
         await init_db(bot)
-        await execute_db(bot, "DELETE FROM notifications WHERE user_id=?", (UID,), commit=True)
-        await execute_db(bot, "DELETE FROM user_seen_products WHERE user_id=?", (UID,), commit=True)
+        for t in ("notifications", "user_seen_products", "notification_feedback"):
+            await execute_db(bot, f"DELETE FROM {t} WHERE user_id=?", (UID,), commit=True)
         await execute_db(bot, "INSERT INTO notifications (user_id, species, regions, server_id) VALUES (?,?,?,?)",
                          (UID, "Lasius niger", "de", SERVER), commit=True)
         cog = N.NotificationsCog(bot)
         res = await asyncio.wait_for(cog.trigger_availability_check(UID, "Lasius niger", "de"), 5)
-        pending = len(cog._feedback_tasks)
-        waiting.set()
         await cog._drain_feedback()
-        st = await execute_db(bot, "SELECT status FROM notifications WHERE user_id=?", (UID,), fetch=True)
-        return res, pending, st[0]["status"]
-    import json, os
-    from pathlib import Path
+        st1 = (await execute_db(bot, "SELECT status FROM notifications WHERE user_id=?", (UID,), fetch=True))[0][0]
+        fb = await execute_db(bot, "SELECT message_id, product_ids FROM notification_feedback WHERE user_id=?",
+                              (UID,), fetch=True)
+        fresh = N.NotificationsCog(bot)                                      # Bot neu gestartet
+        ok = await fresh.handle_feedback_reaction(7700, int(UID), "👍")
+        again = await fresh.handle_feedback_reaction(7700, int(UID), "👍")   # doppelt zählt nicht
+        st2 = (await execute_db(bot, "SELECT status FROM notifications WHERE user_id=?", (UID,), fetch=True))[0][0]
+        seen = await execute_db(bot, "SELECT 1 FROM user_seen_products WHERE user_id=?", (UID,), fetch=True)
+        return res, st1, [tuple(r) for r in fb], ok, again, st2, len(seen), user.texts
     f = Path(os.environ["SHOPS_DATA_FILE"])
     orig = f.read_text(encoding="utf-8")
     f.write_text(json.dumps(_shops()), encoding="utf-8")
     try:
-        res, pending, status = asyncio.run(go())
+        res, st1, fb, ok, again, st2, seen, texts = asyncio.run(go())
     finally:
         f.write_text(orig, encoding="utf-8")
-    assert res is True and pending == 1 and status == "active"
+    assert res is True and st1 == "pending_feedback" and fb == [("7700", '["11"]')]
+    assert ok and not again and st2 == "completed" and seen == 0
+    assert any("close your search" in t for t in texts if t)
+
+
+def test_legacy_pending_feedback_expires():
+    """Altfälle von vor dem Update (Status ohne gespeicherte Rückfrage) bleiben nicht ewig hängen."""
+    import cogs.notifications as N
+
+    async def go():
+        from utils.db import init_db, execute_db
+        user = FakeUser(False)
+        bot = NBot(asyncio.get_running_loop(), user, None)
+        bot.get_user = lambda uid: user
+        await init_db(bot)
+        for t in ("notifications", "notification_feedback"):
+            await execute_db(bot, f"DELETE FROM {t} WHERE user_id=?", (UID,), commit=True)
+        await execute_db(bot, "INSERT INTO notifications (user_id, species, regions, server_id, status, "
+                              "pending_feedback_until) VALUES (?,?,?,?, 'pending_feedback', '2026-01-01 00:00:00')",
+                         (UID, "Lasius niger", "de", SERVER), commit=True)
+        n = await N.NotificationsCog(bot).expire_feedback()
+        st = (await execute_db(bot, "SELECT status FROM notifications WHERE user_id=?", (UID,), fetch=True))[0][0]
+        return n, st, user.texts
+    n, st, texts = asyncio.run(go())
+    assert n == 1 and st == "expired" and any("no feedback received" in t for t in texts if t)

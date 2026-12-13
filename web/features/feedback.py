@@ -23,7 +23,6 @@ Aus cogs/board.py herausgelöst (5.0.0); Logik unverändert.
 import logging
 import csv as _csv
 import io
-import secrets
 from urllib.parse import urlparse
 import discord
 from aiohttp import web
@@ -35,8 +34,8 @@ from config import BOARD_OWNER_ID, BOARD_PUBLIC_URL, VERSION
 from utils.health import _collect_health, _metrics_chip, _system_metrics
 from web.core.render import _render, _ver_key
 from web.core.security import (
-    COOKIE_SECURE, _ADMIN_COOKIE, _admin_guard, _admin_ids, _admin_login_url, _csrf_token, _hmac, _ip,
-    _is_admin, _is_member, _MEMBER_COOKIE, _rate, _safe_local_redirect, _VOTER_COOKIE,
+    _ADMIN_COOKIE, _admin_guard, _admin_ids, _admin_login_url, _csrf_token, _hmac, _ip,
+    _is_admin, _is_member, _MEMBER_COOKIE, _rate, _safe_local_redirect,
 )
 from utils.web_keys import BOT_KEY
 
@@ -137,12 +136,10 @@ async def h_upvote(req):
     sub = await _one(sid)
     if not sub or sub["status"] == "pending":
         raise resp
-    vid = req.cookies.get(_VOTER_COOKIE)
-    if not vid:
-        vid = secrets.token_hex(8)
-        resp.set_cookie(_VOTER_COOKIE, vid, max_age=31536000, httponly=True, samesite="Lax", secure=COOKIE_SECURE)
+    # Eine Stimme pro IP und Eintrag (gehasht, IP wird nicht gespeichert). Ein Cookie wäre
+    # durch Löschen umgehbar; Nachteil: Personen im selben Netz teilen sich eine Stimme.
     await board_exec("INSERT OR IGNORE INTO board_votes (submission_id, voter_hash) VALUES (?,?)",
-                     (sid, _hmac("vote", _ip(req), vid)))
+                     (sid, _hmac("vote1", _ip(req))))
     raise resp
 
 

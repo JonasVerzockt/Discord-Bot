@@ -746,6 +746,7 @@
   "konto_m_inat_code": "Code created. Put it into your iNat bio and then check.",
   "konto_m_inat_unlinked": "iNaturalist unlinked.",
   "konto_m_area_deleted": "Data deleted.",
+  "konto_m_delete_partial": "Some of your data could not be deleted right now. The bot will retry automatically, you don't need to do anything.",
   "konto_m_logout": "You are now logged out on all devices.",
   "intro_skip": "Click or press Esc to skip",
   "konto_intros": "Short intros for occasions when opening the board (holidays, anniversaries, new achievements)",
@@ -1156,6 +1157,8 @@
   "fc_q_abs": "{hi} instead of {base}",
   "fc_q_season": "without weather {x}",
   "fc_q_peak": "flight time {x}",
+  "fc_q_season_only": "season only",
+  "fc_q_season_only_tip": "Weather barely improves the forecast for this taxon (less than 0.02 above “without weather” or below 0.65 within the flight time). It is therefore rated at most “good”, never “very good”.",
   "fc_q_test": "in test: {n}",
   "fc_q_few_tip": "Few flight days in the test years – the figures can vary a lot.",
   "fc_q_noprev_tip": "No previous version yet: appears at the earliest 60 days after a learning run once it has been relearned."

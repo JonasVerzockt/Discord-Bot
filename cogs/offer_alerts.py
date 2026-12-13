@@ -288,9 +288,12 @@ async def _keyword_autocomplete(ctx: discord.AutocompleteContext):
     return [r["keyword_raw"] for r in rows if q in (r["keyword_raw"] or "").lower()][:25]
 
 
+_MAX_MSG_FAILS = 3   # so oft pro Nachricht erneut versuchen, dann überspringen
+
 class OfferAlertsCog(commands.Cog, name="OfferAlerts"):
     def __init__(self, bot: discord.Bot):
         self.bot = bot
+        self._msg_fails: dict[int, int] = {}
         if OFFER_CHANNEL_ID:
             self.scan_offers.start()
 
@@ -637,14 +640,28 @@ class OfferAlertsCog(commands.Cog, name="OfferAlerts"):
                 # Nachtruhe (23–9) bzw. Admin-⏸️: zurückstellen statt melden. Der
                 # Cursor läuft trotzdem weiter (blockiert nicht); nachgeliefert wird
                 # in _release_deferred, sobald der Grund wegfällt.
-                reason = await self._defer_reason(m)
-                if reason:
-                    await self._add_deferred(m.id, reason)
-                else:
-                    await self._process_hits(m, by_kw, distinct)
+                try:
+                    reason = await self._defer_reason(m)
+                    if reason:
+                        await self._add_deferred(m.id, reason)
+                    else:
+                        await self._process_hits(m, by_kw, distinct)
+                except Exception:
+                    # Eine kaputte Nachricht darf den Scan nicht für immer blockieren:
+                    # nach _MAX_MSG_FAILS Fehlversuchen wird sie übersprungen.
+                    failmap = self.__dict__.setdefault("_msg_fails", {})
+                    fails = failmap.get(m.id, 0) + 1
+                    failmap[m.id] = fails
+                    if fails < _MAX_MSG_FAILS:
+                        logger.warning("offer_alerts: Nachricht %s Versuch %d/%d fehlgeschlagen",
+                                       m.id, fails, _MAX_MSG_FAILS, exc_info=True)
+                        raise
+                    logger.error("offer_alerts: Nachricht %s nach %d Fehlversuchen übersprungen",
+                                 m.id, fails, exc_info=True)
+                self.__dict__.get("_msg_fails", {}).pop(m.id, None)
                 new_cursor = m.id              # erst nach erfolgreicher Verarbeitung weiter
         except Exception as e:
-            logger.warning("offer_alerts scan: %s", e)
+            logger.warning("offer_alerts scan: %s", e, exc_info=True)
         if new_cursor != int(cursor):
             await self._set_cursor(new_cursor)
         await self._release_deferred(ch, by_kw, distinct)
