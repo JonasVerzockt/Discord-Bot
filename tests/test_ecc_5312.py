@@ -400,7 +400,9 @@ def test_leaflet_download_rejected_on_hash_mismatch(tmp_path, monkeypatch):
     dest = tmp_path / "leaflet.js"
     out = M._download("https://unpkg.com/leaflet@1.9.4/dist/leaflet.js", dest, True)
     assert out.startswith("✗") and "SHA-256" in out and not dest.exists()
-    assert set(M.PINNED_SHA256) == {d.name for u, d in M.SOURCES if "unpkg.com" in u}
+    from urllib.parse import urlparse
+    assert set(M.PINNED_SHA256) == {
+        d.name for u, d in M.SOURCES if urlparse(u).hostname == "unpkg.com"}
 
 
 
