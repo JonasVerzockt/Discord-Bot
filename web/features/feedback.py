@@ -26,7 +26,7 @@ import io
 from urllib.parse import urlparse
 import discord
 from aiohttp import web
-from utils.board_db import board_exec, board_one, board_query
+from utils.board_db import board_exec, board_one, board_query, board_tx
 from utils.timez import now_berlin
 from utils.board_i18n import flash_text, pick_lang, translate
 from config import BOARD_OWNER_ID, BOARD_PUBLIC_URL, VERSION
@@ -34,6 +34,8 @@ from config import BOARD_OWNER_ID, BOARD_PUBLIC_URL, VERSION
 from utils.health import _collect_health, _metrics_chip, _system_metrics
 from web.core.render import _render, _ver_key
 from web.core.security import (
+    _captcha_ok, _make_captcha, _same_site,
+    _logout_everywhere,
     _ADMIN_COOKIE, _admin_guard, _admin_ids, _admin_login_url, _csrf_token, _hmac, _ip,
     _is_admin, _is_member, _MEMBER_COOKIE, _rate, _safe_local_redirect,
 )
@@ -77,6 +79,8 @@ async def _comments(sid):
 
 async def h_board(req):
     lang = pick_lang(req)
+    if not _rate("board:" + _hmac("st", _ip(req)), 120, 60):
+        raise web.HTTPTooManyRequests(text="rate limited")
     items = await _rows("WHERE status!='pending' ORDER BY id DESC")
     # 'Erledigt'-Karten tragen eine Version -> nach Version absteigend (neueste oben);
     # alle anderen Spalten haben keine Version ((0,0,0,0)) und bleiben so bei id DESC.
@@ -91,8 +95,14 @@ async def h_board(req):
     return resp
 
 
+def _submit_page(req, lang, flash="", form=None):
+    q, sig = _make_captcha()
+    return _render(req, "submit", title=translate(lang, "submit_h"), types=TYPES,
+                   captcha_q=q, captcha_sig=sig, flash=flash, form=form or {})
+
+
 async def h_submit_form(req):
-    return _render(req, "submit", title=translate(pick_lang(req), "submit_h"), types=TYPES)
+    return _submit_page(req, pick_lang(req))
 
 
 async def h_submit(req):
@@ -103,9 +113,11 @@ async def h_submit(req):
     if not _rate("submit:" + _ip(req), RATE_SUBMIT_PER_H, 3600):
         raise web.HTTPFound(f"/?m=too_many&lang={lang}")
     title = (d.get("title") or "").strip()[:120]
+    keep = {k: (d.get(k) or "")[:4000] for k in ("type", "title", "body", "submitter_name")}
     if not title:
-        return _render(req, "submit", title=translate(lang, "submit_h"), types=TYPES,
-                       flash=translate(lang, "flash_title_missing"))
+        return _submit_page(req, lang, translate(lang, "flash_title_missing"), keep)
+    if not _captcha_ok(d):
+        return _submit_page(req, lang, translate(lang, "flash_contact_captcha"), keep)
     sh = _hmac("submit", _ip(req))
     n = await board_one("SELECT COUNT(*) AS n FROM board_submissions WHERE submitter_hash=? "
                         "AND created_at > datetime('now','-1 hour')", (sh,))
@@ -131,6 +143,8 @@ async def h_upvote(req):
     if urlparse(target).netloc or urlparse(target).scheme or not target.startswith("/"):
         target = "/"
     resp = web.HTTPFound(target)
+    if not _same_site(req):                       # Stimme nur vom Board selbst, nicht von fremden Seiten
+        raise resp
     if not _rate("vote:" + _ip(req), 30, 300):
         raise resp
     sub = await _one(sid)
@@ -173,6 +187,10 @@ async def h_login_form(req):
 
 
 async def h_logout(req):
+    if not _same_site(req):
+        # Von einer fremden Seite ausgelöst (<img src=…/logout>): nichts tun, nur weiterleiten
+        raise web.HTTPFound("/")
+    await _logout_everywhere(req)
     resp = web.HTTPFound("/")
     resp.del_cookie(_ADMIN_COOKIE)
     resp.del_cookie(_MEMBER_COOKIE)         # ein Login setzt beide → Abmelden entfernt beide
@@ -225,9 +243,9 @@ async def h_status(req):
 async def h_delete(req):
     await _admin_guard(req)
     sid = int(req.match_info["id"])
-    await board_exec("DELETE FROM board_submissions WHERE id=?", (sid,))
-    await board_exec("DELETE FROM board_votes WHERE submission_id=?", (sid,))
-    await board_exec("DELETE FROM board_comments WHERE submission_id=?", (sid,))
+    await board_tx([("DELETE FROM board_votes WHERE submission_id=?", (sid,)),
+                    ("DELETE FROM board_comments WHERE submission_id=?", (sid,)),
+                    ("DELETE FROM board_submissions WHERE id=?", (sid,))])
     raise web.HTTPFound(f"/admin?lang={pick_lang(req)}")
 
 

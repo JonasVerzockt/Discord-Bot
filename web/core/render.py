@@ -36,7 +36,8 @@ from markupsafe import Markup
 from utils.map_geodata import boundary_credit_html
 
 from web.core.partners import _load_partners
-from web.core.security import _aam_member, _chat_ttl, _chat_uid, _is_admin, _member_csrf
+from web.core.security import (_ADMIN_COOKIE, _MEMBER_COOKIE, _aam_member, _chat_ttl, _chat_uid,
+                               _is_admin, _member_csrf)
 
 
 # Vendored statische Assets (Chart.js self-hosted, kein CDN) unter <repo>/static/.
@@ -102,8 +103,10 @@ def _render(req, name, title="Board", flash="", **ctx):
     i18n.update(ctx)   # template-spezifischer Kontext (items, cols, …) ergänzt/gewinnt
     html = ENV.get_template(name).render(title=title, flash=flash, admin=_is_admin(req), **i18n)
     resp = web.Response(text=html, content_type="text/html")
-    if chat_uid:
-        resp.headers["Cache-Control"] = "private, no-store"   # Seite enthält Mitglieder-Token
+    # Mit Login-Cookie enthält die Seite persönliche Daten bzw. Tokens → nie zwischenspeichern
+    if chat_uid or req.cookies.get(_MEMBER_COOKIE) or req.cookies.get(_ADMIN_COOKIE):
+        resp.headers["Cache-Control"] = "private, no-store"
+    resp.headers["Vary"] = "Cookie"
     return resp
 
 

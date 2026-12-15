@@ -36,7 +36,7 @@ from utils.timez import utc_naive
 
 import discord
 
-from utils.db import execute_db, execute_tx
+from utils.db import execute_db, execute_tx, execute_tx_fn
 from utils.timez import BERLIN
 
 logger = logging.getLogger(__name__)
@@ -258,12 +258,17 @@ async def export_user(bot, uid) -> dict:
             logger.error("konto export %s: %s", key, e)
             data[key] = None
             errors.append(key)
-    # Gepostete Rabattcodes werden über den Discord-Benutzernamen zugeordnet.
+    # Gepostete Rabattcodes: über die Discord-ID, ältere Einträge (ohne ID) über den Namen.
     try:
-        u = bot.get_user(int(uid)) or await bot.fetch_user(int(uid))
-        uname = getattr(u, "name", None)
+        uname, gone = await _discord_lookup(bot, uid)
         data["discount_codes_posted"] = [dict(r) for r in await execute_db(
-            bot, "SELECT * FROM discount_codes WHERE author=?", (uname,), fetch=True) or []] if uname else []
+            bot, "SELECT * FROM discount_codes WHERE author_id=? "
+                 "OR (author_id IS NULL AND author=? AND author<>'')", (str(uid), uname), fetch=True) or []]
+        if not uname and not gone and await execute_db(
+                bot, "SELECT 1 FROM discount_codes WHERE author_id IS NULL AND author<>'' LIMIT 1", fetch=True):
+            # ältere Codes ohne ID sind nur über den Namen auffindbar – ehrlich als unvollständig melden
+            logger.warning("konto export discount_codes: Discord-Name nicht abrufbar, ältere Codes fehlen evtl.")
+            errors.append("discount_codes_posted")
     except Exception as e:
         logger.warning("konto export discount_codes: %s", e)
         data["discount_codes_posted"] = None
@@ -348,12 +353,13 @@ AREAS: dict[str, list[tuple[str, bool]]] = {
 }
 
 
-async def delete_area(bot, uid, area: str) -> tuple[int, list[str]]:
+async def delete_area(bot, uid, area: str, fresh: bool = True) -> tuple[int, list[str]]:
     """Löscht einen Bereich (oder 'all'). Jeder Bereich läuft in EINER Transaktion (alles
     oder nichts). Gibt (betroffene Zeilen, fehlgeschlagene Bereiche) zurück; fehlgeschlagene
-    Bereiche landen in account_delete_retry und werden automatisch erneut versucht."""
+    Bereiche landen in account_delete_retry und werden automatisch erneut versucht.
+    fresh=True (neuer Auftrag aus dem Board): Versuchszähler eines alten Nachlaufs neu ab 0."""
     uid = str(int(uid))
-    names = list(AREAS) if area == "all" else [area]
+    names = list(AREAS) if area == "all" else [a for a in (area,) if a in AREAS]
     total, failed = 0, []
     for name in names:
         stmts = [(sql, (int(uid) if as_int else uid,)) for sql, as_int in AREAS.get(name, [])]
@@ -364,49 +370,118 @@ async def delete_area(bot, uid, area: str) -> tuple[int, list[str]]:
         except Exception as e:
             logger.error("🗑️ Konto-Löschung %s für %s fehlgeschlagen: %s", name, uid, e)
             failed.append(name)
-            await _queue_retry(bot, uid, name, e)
-    if area == "all":
-        # Gepostete Rabattcodes hängen am Discord-Namen → Namen entfernen, Code bleibt
+            await _queue_retry(bot, uid, name, e, reset=fresh)
+    if area in ("all", "discount"):
+        # Gepostete Rabattcodes: Autor entfernen, der Code selbst bleibt
         try:
-            u = bot.get_user(int(uid)) or await bot.fetch_user(int(uid))
-            uname = getattr(u, "name", None)
-            if uname:
-                total += max(0, await execute_db(
-                    bot, "UPDATE discount_codes SET author='' WHERE author=?", (uname,), commit=True) or 0)
+            total += await _anon_discount(bot, uid)
+            await execute_db(bot, "DELETE FROM account_delete_retry WHERE user_id=? AND area='discount'",
+                             (uid,), commit=True)
+        except _NameUnknown as e:
+            logger.warning("🗑️ Rabattcodes %s: %s", uid, e)
+            failed.append("discount")
+            await _queue_retry(bot, uid, "discount", e, reset=fresh)
         except Exception as e:
-            logger.warning("🗑️ Rabattcode-Autor für %s nicht entfernt: %s", uid, e)
+            logger.error("🗑️ Rabattcode-Autor für %s nicht entfernt: %s", uid, e)
+            failed.append("discount")
+            await _queue_retry(bot, uid, "discount", e, reset=fresh)
     if area in ("settings", "all") and "settings" not in failed:
         # Einstellungen zurücksetzen, „überall abmelden“ aber behalten (sonst wären alte
         # Sitzungen wieder gültig).
-        keep = prefs(uid)["logout_before"]
         try:
-            await execute_db(bot, "DELETE FROM user_prefs WHERE user_id=?", (uid,), commit=True)
-            _PREFS.pop(uid, None)
-            if keep:
-                await set_prefs(bot, uid, logout_before=keep)
+            await _reset_prefs(bot, uid)
         except Exception as e:
             logger.error("🗑️ Konto-Einstellungen für %s nicht gelöscht: %s", uid, e)
             failed.append("prefs")
-            await _queue_retry(bot, uid, "prefs", e)
+            await _queue_retry(bot, uid, "prefs", e, reset=fresh)
     logger.info("🗑️ Konto: Bereich %s gelöscht (%d Zeilen%s)", area, total,
                 f", fehlgeschlagen: {', '.join(failed)}" if failed else "")
     return total, failed
 
 
-async def _queue_retry(bot, uid: str, area: str, err: Exception) -> None:
+async def _queue_retry(bot, uid: str, area: str, err: Exception, reset: bool = False) -> None:
     try:
         await execute_db(bot,
             "INSERT INTO account_delete_retry (user_id, area, attempts, last_error) VALUES (?,?,0,?) "
-            "ON CONFLICT(user_id, area) DO UPDATE SET last_error=excluded.last_error",
-            (uid, area, str(err)[:200]), commit=True)
+            "ON CONFLICT(user_id, area) DO UPDATE SET last_error=excluded.last_error, "
+            "attempts=CASE WHEN ? THEN 0 ELSE attempts END, "
+            "created_at=CASE WHEN ? THEN datetime('now') ELSE created_at END",   # Frist ab neuem Auftrag
+            (uid, area, str(err)[:200], 1 if reset else 0, 1 if reset else 0), commit=True)
     except Exception as e:
         logger.error("🗑️ Nachlauf für %s/%s nicht vorgemerkt: %s", uid, area, e)
 
 
+RETRY_MAX = 50                          # danach kein automatischer Nachlauf mehr (Fehler im Log + PN)
+
+
+async def _discord_lookup(bot, uid) -> tuple[str, bool]:
+    """(Discord-Benutzername, Konto gelöscht?) – nur für ältere Rabattcodes ohne ID.
+    Gelöscht = Discord meldet „Unknown User“ (NotFound): dann gibt es keinen Namen mehr, den
+    man abwarten könnte. Andere Fehler (Netz, Rate-Limit) gelten als vorübergehend."""
+    try:
+        u = bot.get_user(int(uid)) or await bot.fetch_user(int(uid))
+        return (getattr(u, "name", None) or ""), False
+    except discord.NotFound:
+        logger.info("Discord-Konto %s existiert nicht mehr – nur Zuordnung über die ID", uid)
+        return "", True
+    except Exception as e:
+        logger.info("Discord-Name für %s nicht abrufbar (%s) – nur Zuordnung über die ID", uid, e)
+        return "", False
+
+
+async def _discord_name(bot, uid) -> str:
+    return (await _discord_lookup(bot, uid))[0]
+
+
+class _NameUnknown(RuntimeError):
+    """Discord-Name nicht ermittelbar, aber alte Codes ohne Konto-ID vorhanden → später erneut."""
+
+
+async def _anon_discount(bot, uid) -> int:
+    uname, gone = await _discord_lookup(bot, uid)
+    if not uname and await execute_db(bot, "SELECT 1 FROM discount_codes WHERE author_id IS NULL "
+                                           "AND author<>'' LIMIT 1", fetch=True):
+        n = max(0, await execute_db(bot, "UPDATE discount_codes SET author='', author_id=NULL "
+                                         "WHERE author_id=?", (str(uid),), commit=True) or 0)
+        if gone:
+            # Konto gelöscht: ein Name kommt nie mehr – mit der ID ist alles Mögliche getan.
+            logger.warning("🗑️ Rabattcodes %s: %d Code(s) mit Konto-ID anonymisiert; Discord-Konto "
+                           "gelöscht – alte Codes ohne Konto-ID (nur Name) sind nicht zuordenbar", uid, n)
+            return n
+        raise _NameUnknown(f"{n} Code(s) mit Konto-ID anonymisiert; Discord-Name nicht ermittelbar – "
+                           "alte Codes ohne Konto-ID (nur Name) dieser Person können vorhanden sein, "
+                           "neuer Versuch im Nachlauf")
+    return max(0, await execute_db(
+        bot, "UPDATE discount_codes SET author='', author_id=NULL WHERE author_id=? "
+             "OR (author_id IS NULL AND author=? AND author<>'')", (str(uid), uname), commit=True) or 0)
+
+
+async def _reset_prefs(bot, uid) -> None:
+    """Einstellungen löschen, „überall abmelden“ (logout_before) aber in DERSELBEN Transaktion
+    behalten – Lesen und Schreiben ohne Lücke (BEGIN IMMEDIATE), sonst könnte ein gleichzeitiges
+    „überall abmelden“ verloren gehen und alte Sitzungen wären wieder gültig."""
+    uid = str(uid)
+    cached = int(prefs(uid)["logout_before"] or 0)   # Cache nur als Untergrenze (kann leer sein)
+
+    def _tx(conn):
+        row = conn.execute("SELECT logout_before FROM user_prefs WHERE user_id=?", (uid,)).fetchone()
+        keep = max(int((row[0] if row else 0) or 0), cached)
+        conn.execute("DELETE FROM user_prefs WHERE user_id=?", (uid,))
+        if keep:
+            conn.execute("INSERT INTO user_prefs (user_id, logout_before, updated_at) "
+                         "VALUES (?,?,datetime('now'))", (uid, keep))
+        return keep
+
+    keep = await execute_tx_fn(bot, _tx)
+    _PREFS.pop(uid, None)
+    if keep:
+        _PREFS[uid] = {**DEFAULTS, "logout_before": keep}
+
+
 async def retry_pending_deletes(bot) -> int:
     """Vorgemerkte, fehlgeschlagene Löschungen erneut ausführen. Gibt die Zahl erledigter zurück."""
-    rows = await execute_db(bot, "SELECT user_id, area FROM account_delete_retry ORDER BY created_at",
-                            fetch=True) or []
+    rows = await execute_db(bot, "SELECT user_id, area, attempts FROM account_delete_retry "
+                                 "WHERE attempts < ? ORDER BY created_at", (RETRY_MAX,), fetch=True) or []
     done = 0
     for r in rows:
         uid, area = r["user_id"], r["area"]
@@ -414,21 +489,34 @@ async def retry_pending_deletes(bot) -> int:
                          (uid, area), commit=True)
         try:
             if area == "prefs":
-                keep = prefs(uid)["logout_before"]
-                await execute_db(bot, "DELETE FROM user_prefs WHERE user_id=?", (uid,), commit=True)
-                _PREFS.pop(uid, None)
-                if keep:
-                    await set_prefs(bot, uid, logout_before=keep)
+                await _reset_prefs(bot, uid)
+                await execute_db(bot, "DELETE FROM account_delete_retry WHERE user_id=? AND area=?",
+                                 (uid, area), commit=True)
+                ok = True
+            elif area not in AREAS and area not in ("all", "discount"):
+                # unbekannter Bereich (z. B. nach Umbenennung): nichts zu tun, nicht 50-mal still wiederholen
+                logger.error("🗑️ Nachlauf %s: unbekannter Bereich %r – Eintrag entfernt", uid, area)
                 await execute_db(bot, "DELETE FROM account_delete_retry WHERE user_id=? AND area=?",
                                  (uid, area), commit=True)
                 ok = True
             else:
-                _n, failed = await delete_area(bot, uid, area)
+                _n, failed = await delete_area(bot, uid, area, fresh=False)
                 ok = not failed
         except Exception as e:
             logger.error("🗑️ Nachlauf %s/%s: %s", uid, area, e)
             ok = False
         done += ok
+        if not ok and r["attempts"] + 1 >= RETRY_MAX:
+            msg = (f"🗑️ Konto-Löschung {uid}/{area}: {RETRY_MAX} automatische Versuche gescheitert. "
+                   "Bitte von Hand prüfen (Tabelle account_delete_retry).")
+            logger.error(msg)
+            try:
+                from utils.health import _owner_dm
+                if not await _owner_dm(bot, msg):
+                    logger.warning("🗑️ Hinweis-PN an Betreiber nicht zustellbar (Bot nicht bereit "
+                                   "oder BOARD_OWNER_ID fehlt) – siehe Fehler oben im Log")
+            except Exception as e:
+                logger.warning("🗑️ Hinweis-PN an Betreiber fehlgeschlagen: %s", e)
     if rows:
         logger.info("🗑️ Lösch-Nachlauf: %d/%d erledigt", done, len(rows))
     return done
@@ -483,7 +571,7 @@ async def collect(bot, uid, lang: str) -> dict:
         d["inat_year"] = await I.user_stats(bot, uid, y)
         d["inat_all"] = await I.user_stats(bot, uid)
     except Exception as e:
-        logger.debug("konto inat: %s", e)
+        logger.warning("konto inat: %s", e)
         d.update(inat=None, inat_pending=None, inat_year={"obs": 0, "species": 0, "taxa": []},
                  inat_all={"obs": 0, "species": 0, "taxa": []})
 
@@ -540,7 +628,7 @@ async def collect(bot, uid, lang: str) -> dict:
     # KI-Chat-Budget (nur der eigene Tagesanteil, in Prozent)
     try:
         from utils.ai_chat import get_budget_status, _reset_time_str
-        b = get_budget_status(int(uid))
+        b = await asyncio.to_thread(get_budget_status, int(uid))
         d["ai"] = {"pct": int(min(100.0, round(b.get("user_pct", 0.0)))),
                    "global_pct": int(min(100.0, round(b.get("global_pct", 0.0)))),
                    "month_pct": int(min(100.0, round(b.get("month_pct", 0.0)))),
@@ -549,7 +637,7 @@ async def collect(bot, uid, lang: str) -> dict:
                    "credit": round(b.get("user_credit", 0.0), 2),
                    "reset": _reset_time_str()}
     except Exception as e:
-        logger.debug("konto ai: %s", e)
+        logger.warning("konto ai: %s", e)
         d["ai"] = None
     return d
 

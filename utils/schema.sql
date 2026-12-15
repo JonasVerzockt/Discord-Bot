@@ -269,6 +269,7 @@ CREATE TABLE IF NOT EXISTS discount_codes (
     min_order       TEXT,
     message_date    TEXT,
     author          TEXT,
+    author_id       TEXT,                 -- Discord-ID (Zuordnung für Auskunft/Löschung)
     status_override TEXT,
     created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
     UNIQUE(message_id, code, shop)

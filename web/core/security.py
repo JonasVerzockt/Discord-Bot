@@ -194,7 +194,7 @@ def _csrf_token(req) -> str:
 
 def _csrf_ok(req, form) -> bool:
     exp = _csrf_token(req)
-    return bool(exp) and hmac.compare_digest(form.get("csrf", ""), exp)
+    return bool(exp) and isinstance(form.get("csrf"), str) and hmac.compare_digest(form.get("csrf"), exp)
 
 
 def _chat_ttl() -> int:
@@ -274,7 +274,7 @@ _LOGIN_NEXT_RE = re.compile(r"^/(?:art|shops|shop|admin|rueckblick|konto)(?:/[A-
 def _login_next(path: str) -> str:
     """Rücksprung nach dem Discord-Login – nur auf Art-/Händler-/Rückblick-/Kontoseiten (Whitelist)."""
     p = (path or "").strip()
-    return p if _LOGIN_NEXT_RE.match(p) else ""
+    return p if _LOGIN_NEXT_RE.fullmatch(p) else ""
 
 
 def _member_sign(uid: str, exp: int) -> str:
@@ -327,3 +327,31 @@ def _member_csrf(uid: str) -> str:
     Token, alte (z. B. abgefangene) Tokens sind wertlos."""
     gen = ACC.prefs(uid).get("logout_before") or 0
     return _hmac("mcsrf", f"{uid}:{int(gen)}")[:32]
+
+
+def _same_site(req) -> bool:
+    """Aufruf kommt von der eigenen Seite (oder direkt eingetippt)? Schützt GET-Aktionen
+    wie Abmelden vor fremden Seiten (<img src=…/logout>). Moderne Browser senden
+    Sec-Fetch-Site; sonst entscheidet der Referer (fehlt auch er, gilt der Aufruf als fremd)."""
+    sfs = req.headers.get("Sec-Fetch-Site")
+    if sfs is not None:
+        return sfs in ("same-origin", "none")
+    # Alte Browser ohne Fetch-Metadaten: nur mit passendem Referer (ein Klick auf der eigenen
+    # Seite sendet ihn wegen Referrer-Policy strict-origin-when-cross-origin immer).
+    ref = urlparse(req.headers.get("Referer", "")).netloc
+    if not ref:
+        return False
+    own = {req.host}
+    if BOARD_PUBLIC_URL:
+        own.add(urlparse(BOARD_PUBLIC_URL).netloc)
+    return ref in own
+
+
+async def _logout_everywhere(req) -> None:
+    """Abmelden = überall abmelden: alle bisher ausgestellten Cookies dieser Person
+    (Admin und Mitglied, alle Geräte) werden serverseitig ungültig (logout_before)."""
+    if not _same_site(req):
+        return
+    uid = _is_member(req) or ((_admin_session(req) or (None,))[0])
+    if uid:
+        await ACC.set_prefs(req.app[BOT_KEY], uid, logout_before=ACC.now_epoch())

@@ -32,7 +32,7 @@ Zeitplan:
 import asyncio
 import logging
 import random
-from datetime import timedelta, time as dtime
+from datetime import date, datetime, timedelta, time as dtime
 from utils.timez import utc_naive
 
 import discord
@@ -51,6 +51,15 @@ logger = logging.getLogger(__name__)
 _PIPELINE_TIMES = [dtime(hour=h, minute=5, tzinfo=BERLIN) for h in range(24)]
 # Datenbank-Backup täglich nachts (ruhige Zeit, nach dem Grabber-Lauf um :00).
 _BACKUP_TIME = dtime(hour=3, minute=30, tzinfo=BERLIN)
+
+
+def optimize_due(today, last_d) -> bool:
+    """DB-Wartung fällig? Sonntags immer; sonst nur, wenn seit dem letzten Sonntag noch kein
+    Lauf war (Bot war sonntags aus → am nächsten Tag nachholen, auch nach mehreren Ausfällen)."""
+    if today.weekday() == 6 or last_d is None:
+        return True
+    last_sunday = today - timedelta(days=(today.weekday() + 1) % 7)
+    return last_d < last_sunday
 
 
 class TasksCog(commands.Cog, name="Tasks"):
@@ -152,15 +161,19 @@ class TasksCog(commands.Cog, name="Tasks"):
                     rows,
                 )
                 logger.info(f"🏪 Shop-Daten neu geladen: {len(rows)} Shops")
-                try:
-                    from utils.sheet import sync_warnings_from_sheet
-                    await sync_warnings_from_sheet(self.bot)
-                except Exception as e:
-                    logger.error(f"❌ sync_warnings error: {e}")
             except Exception as e:
                 ok = False
                 logger.error(f"❌ Pipeline/Shop-Reload error: {e}", exc_info=True)
             steps.append(("Shop-Reload", ok))
+
+            # Community-Warnungen aus dem Sheet (eigener Schritt, damit ein Fehler sichtbar ist)
+            try:
+                from utils.sheet import sync_warnings_from_sheet
+                ok = (await sync_warnings_from_sheet(self.bot)) != -1
+            except Exception as e:
+                ok = False
+                logger.error(f"❌ sync_warnings error: {e}", exc_info=True)
+            steps.append(("Warnungen", ok))
 
             # Schritt 2 + 3: abhängige Prüfungen im PriceTracking-Cog (sequenziell)
             pt = self.bot.cogs.get("PriceTracking")
@@ -287,20 +300,45 @@ class TasksCog(commands.Cog, name="Tasks"):
     async def before_retention(self):
         await self.bot.wait_until_ready()
 
-    # ── DB-Optimierung wöchentlich ────────────────────────────────────────────
-    @tasks.loop(hours=168)
+    # ── DB-Optimierung wöchentlich (Sonntag 04:41; verpasst → am nächsten Tag nachholen) ─────
+    @tasks.loop(time=dtime(hour=4, minute=41, tzinfo=BERLIN))
     async def optimize_db(self):
+        today = datetime.now(BERLIN).date()
         try:
-            await execute_db(self.bot, "VACUUM", commit=True)
-            await execute_db(self.bot, "ANALYZE", commit=True)
-            logger.info("🗄️ DB VACUUM + ANALYZE abgeschlossen")
+            # Sonntags – oder nachholen, wenn seit dem letzten Sonntag noch kein Lauf war.
+            last = await execute_db(self.bot, "SELECT value FROM bot_flags WHERE key='db_optimize_last'", fetch=True)
+            last_d = date.fromisoformat(last[0]["value"]) if last else None
         except Exception as e:
-            logger.error(f"❌ optimize_db error: {e}")
+            logger.warning("🗄️ DB-Wartung: letztes Datum nicht lesbar (%s)", e)
+            last_d = None
+        if not optimize_due(today, last_d):
+            return
+        if today.weekday() != 6:
+            logger.info("🗄️ DB-Wartung nachgeholt (letzte: %s)", last_d or "unbekannt")
+        try:
+            # VACUUM sperrt alle Schreiber für die ganze Dauer → nur, wenn sich das lohnt
+            pc = await execute_db(self.bot, "PRAGMA page_count", fetch=True)
+            fl = await execute_db(self.bot, "PRAGMA freelist_count", fetch=True)
+            pages, free = (pc[0][0] if pc else 0), (fl[0][0] if fl else 0)
+            if pages and free / pages > 0.20:
+                try:
+                    await execute_db(self.bot, "VACUUM", commit=True)
+                    logger.info("🗄️ DB VACUUM (%.0f %% frei) abgeschlossen", 100 * free / pages)
+                except Exception as e:      # z. B. „database is locked“ → nächste Woche erneut
+                    logger.warning("🗄️ DB VACUUM übersprungen (%s) – nächster Versuch nächsten Sonntag", e)
+            else:
+                logger.info("🗄️ DB VACUUM nicht nötig (%.0f %% frei)", 100 * free / pages if pages else 0)
+            await execute_db(self.bot, "ANALYZE", commit=True)
+            logger.info("🗄️ DB ANALYZE abgeschlossen")   # PRAGMA optimize danach wäre wirkungslos
+            await execute_db(self.bot, "INSERT INTO bot_flags (key, value, updated_by) VALUES ('db_optimize_last', ?, 'optimize_db') "
+                                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=datetime('now')", (today.isoformat(),),
+                             commit=True)
+        except Exception as e:
+            logger.error(f"❌ optimize_db error: {e}", exc_info=True)
 
     @optimize_db.before_loop
     async def before_optimize(self):
         await self.bot.wait_until_ready()
-        await asyncio.sleep(align_delay_seconds(3600))   # Start auf die nächste volle Stunde
 
     # ── Bot-Status alle 2 Minuten mit rotierenden Ameisen-Sprüchen ──────────
     _ANT_QUOTES = [

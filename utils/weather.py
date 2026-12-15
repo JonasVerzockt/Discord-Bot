@@ -89,7 +89,9 @@ async def _fetch(session, lat: float, lon: float, day: date) -> dict | None:
                 return {"limit": True}
             if r.status != 200:
                 logger.warning("🌦️ Open-Meteo HTTP %s (%s): %s", r.status, day, (await r.text())[:300])
-                return None
+                if r.status >= 500 or r.status in (408, 425):
+                    return {"error": True, "reason": f"HTTP {r.status}"}   # vorübergehend → später erneut
+                return None                     # 4xx: Anfrage dauerhaft nicht beantwortbar
             return await r.json()
     except Exception as e:
         logger.info("🌦️ Open-Meteo nicht erreichbar: %s", e)

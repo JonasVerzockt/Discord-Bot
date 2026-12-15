@@ -119,7 +119,7 @@ async def _finder(req, idx: dict, lang: str) -> dict:
            "rows": [], "more": 0, "uid": None}
     uid = _aam_member(req)
     if uid:
-        out.update(uid=uid, csrf=_member_csrf(uid), back=req.path_qs if _BACK_RE.match(req.path_qs) else "/art")
+        out.update(uid=uid, csrf=_member_csrf(uid), back=req.path_qs if _BACK_RE.fullmatch(req.path_qs) else "/art")
     if not out["active"]:
         return out
     ch_ids = set()

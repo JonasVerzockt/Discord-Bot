@@ -1,0 +1,112 @@
+# Lockfile aktualisieren: Dependabot ändert nur requirements.txt. Diese Action erzeugt bei
+# Dependabot-Pull-Requests requirements.lock (mit SHA-256-Hashes) neu und committet es in den
+# Pull Request. So bleibt der Auto-Deploy (update.py) immer bei der Hash-Prüfung; ohne
+# passendes Lockfile bricht er ab.
+#
+# Sicherheit: zwei getrennte Jobs.
+#   1. „compile“ hat NUR Leserechte. pip-compile löst dort fremde Pakete auf (kann Code aus
+#      Paketquellen ausführen) und tests/lock_check.py prüft das Ergebnis. Es geht nur als Text
+#      (gzip + base64) weiter.
+#   2. „push“ hat Schreibrechte, führt KEINEN Python-Code und nichts aus dem Repo aus: nur
+#      Shell-Befehle (entpacken mit Größenlimit, Zeilenformat prüfen, committen, pushen).
+#
+# Hinweis (GitHub): Ein Push mit GITHUB_TOKEN auf einen Pull Request startet dessen Tests erst
+# nach Freigabe auf der Pull-Request-Seite („Approve and run“). Vor dem Merge also kurz
+# freigeben und grün abwarten.
+name: Lockfile aktualisieren
+
+on:
+  pull_request:
+    branches: [beta]
+    paths: [requirements.txt]
+
+permissions: {}
+
+concurrency:
+  group: lock-refresh-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    # Nur Pull Requests, die Dependabot in DIESEM Repo angelegt hat (keine Forks)
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      lock: ${{ steps.pack.outputs.lock }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"        # wie auf dem Server
+
+      - name: Lockfile neu erzeugen und prüfen (pip-tools, gleiche Version wie bisher)
+        run: |
+          python -m pip install --quiet "pip-tools==7.7.0"
+          pip-compile --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url \
+            -o requirements.lock requirements.txt
+          python tests/lock_check.py
+
+      - name: Lockfile als Text weitergeben
+        id: pack
+        run: echo "lock=$(gzip -9 -c requirements.lock | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+  push:
+    needs: compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write                  # nötig, um requirements.lock in den PR-Zweig zu schreiben
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Lockfile übernehmen und Format prüfen (nur Shell, kein Code aus dem Repo)
+        env:
+          LOCK_B64: ${{ needs.compile.outputs.lock }}
+        run: |
+          set -euo pipefail
+          fail() { echo "Lockfile abgelehnt: $1" >&2; exit 1; }
+          [ -n "$LOCK_B64" ] || fail "keine Ausgabe vom compile-Job"
+          # Größenlimit schon beim Entpacken (kein volllaufender Datenträger)
+          printf '%s' "$LOCK_B64" | base64 -d | gunzip -c | head -c 2000001 > "$RUNNER_TEMP/lock.new" \
+            || fail "Daten vom compile-Job nicht lesbar"
+          [ -s "$RUNNER_TEMP/lock.new" ] || fail "leere Datei"
+          [ "$(wc -c < "$RUNNER_TEMP/lock.new")" -le 2000000 ] || fail "größer als 2 MB"
+          # grep: 0 = Treffer (verbotene Zeile), 1 = keine Treffer, 2 = Fehler → nur 1 ist ok
+          # Nur druckbares ASCII + Zeilenumbruch (kein CR/Steuerzeichen: pip trennt Zeilen auch dort)
+          rc=0; LC_ALL=C grep -naP '[^\x0a\x20-\x7e]' "$RUNNER_TEMP/lock.new" || rc=$?
+          [ "$rc" -eq 1 ] || fail "Steuerzeichen oder Nicht-ASCII (siehe oben) oder grep-Fehler (rc=$rc)"
+          # Erlaubt: Kommentare, „name==version [; marker] \“, „--hash=sha256:<64 hex> [\]“.
+          # Name beginnt mit Buchstabe/Ziffer; im Marker kein „-“ (keine Optionen). Die genaue
+          # Marker-Prüfung macht tests/lock_check.py im compile-Job und update.py beim Deploy.
+          rc=0; grep -nEv '^ *$|^ *#|^[A-Za-z0-9][A-Za-z0-9_.-]*==[A-Za-z0-9_.+!-]+( ;[A-Za-z0-9_ .<>=!~,()"'"'"']+)? \\$|^ +--hash=sha256:[0-9a-f]{64}( \\)?$' "$RUNNER_TEMP/lock.new" || rc=$?
+          [ "$rc" -eq 1 ] || fail "nicht erlaubte Zeilen (siehe oben) oder grep-Fehler (rc=$rc)"
+          mv "$RUNNER_TEMP/lock.new" requirements.lock
+
+      - name: Lockfile committen (nur wenn geändert)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          if git diff --quiet -- requirements.lock; then
+            echo "requirements.lock ist schon aktuell."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add requirements.lock
+          git commit -m "Pakete: requirements.lock aktualisiert"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "HEAD:refs/heads/${HEAD_REF}"

@@ -152,7 +152,8 @@ async def gather_stats(bot, user_id: str, username: str | None = None) -> dict:
     s["watches"]         = await _count(bot, "SELECT COUNT(*) FROM user_species_watch WHERE user_id=?", (uid,))
     s["watch_genus"]     = await _count(bot, "SELECT COUNT(*) FROM user_species_watch WHERE user_id=? AND is_genus=1", (uid,))
     s["digest"]          = await _count(bot, "SELECT COUNT(*) FROM digest_subscribers WHERE user_id=?", (uid,))
-    s["codes"]           = (await _count(bot, "SELECT COUNT(*) FROM discount_codes WHERE author=?", (username,))) if username else 0
+    s["codes"]           = await _count(bot, "SELECT COUNT(*) FROM discount_codes WHERE author_id=? "
+                                             "OR (author_id IS NULL AND author=? AND author<>'')", (uid, username or ""))
     s["ai_used"]         = await _count(bot, "SELECT COUNT(*) FROM ai_chat_budget WHERE user_id=?", (uid,))
     try:                                     # iNat: gefundene Arten insgesamt (nur verknüpft + eigene)
         from utils.inat import user_stats as _inat_stats
@@ -288,10 +289,12 @@ async def check_and_grant(bot, user, lang: str = "en") -> list:
     granted = 0
     for a, cur, tgt, unlocked in results:
         if unlocked and a.id not in have:
-            await execute_db(
+            n = await execute_db(
                 bot, "INSERT OR IGNORE INTO achievements (user_id, achievement_id) VALUES (?, ?)",
                 (uid, a.id), commit=True,
             )
+            if not n:
+                continue                  # parallel schon vergeben → keine zweite PN
             granted += 1
             try:
                 title = l10n.get(f"ach_{a.id}_t", lang)

@@ -95,7 +95,7 @@ def test_lock_check_detects_outdated_lock(tmp_path):
     req = tmp_path / "requirements.txt"
     lock = tmp_path / "requirements.lock"
     req.write_text("aiohttp==3.10.0\nPy-Cord==2.8.1\n", encoding="utf-8")
-    lock.write_text("aiohttp==3.10.0 \\\n    --hash=sha256:abc\npy-cord==2.8.1 \\\n    --hash=sha256:def\n",
+    lock.write_text("aiohttp==3.10.0 \\\n    --hash=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\npy-cord==2.8.1 \\\n    --hash=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\n",
                     encoding="utf-8")
     assert lock_check.mismatches(req, lock) == []
     req.write_text("aiohttp==3.11.0\nPy-Cord==2.8.1\n", encoding="utf-8")

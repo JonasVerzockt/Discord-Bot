@@ -33,7 +33,7 @@ import os
 import re
 from datetime import date, datetime, timedelta, timezone
 
-from utils.db import execute_db
+from utils.db import execute_db, execute_tx_fn
 from utils.timez import BERLIN
 
 logger = logging.getLogger(__name__)
@@ -562,29 +562,46 @@ def ai_parse(content: str, posted_utc: datetime) -> dict | None:
 
 
 # ── Speichern ─────────────────────────────────────────────────────────────────
+_W_COLS = ("w_temp", "w_hum", "w_press", "w_wind", "w_cloud", "w_rain24", "w_state", "w_src")
+
+
 async def store(bot, message_id, author_id, posted_utc: datetime, p: dict, source: str,
                 lat=None, lon=None, geo_src=None) -> int:
-    """Ersetzt die Einträge einer Nachricht. Gibt die Zahl der Taxa zurück."""
+    """Ersetzt die Einträge einer Nachricht (in EINER Transaktion: nie halb gelöscht).
+    Schon nachgetragenes Wetter bleibt, wenn Gattung, Datum, Uhrzeit und Ort gleich sind;
+    es wird in derselben Transaktion gelesen, damit ein gleichzeitiger Nachtrag nicht verloren geht.
+    Gibt die Zahl der Taxa zurück."""
     mid = str(message_id)
-    await execute_db(bot, "DELETE FROM swarm_reports WHERE message_id=?", (mid,), commit=True)
-    n = 0
-    for t in p.get("taxa") or []:
-        await execute_db(bot,
-            "INSERT OR IGNORE INTO swarm_reports (message_id, author_id, posted_at, flight_date, flight_time, "
-            "genus, species, qualifier, label, country, region, place, lat, lon, geo_src, temp_c, wind, weather, "
-            "indoor, protected, source, raw_label, taxon_check) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (mid, str(author_id) if author_id else None,
-             posted_utc.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-             p.get("date"), p.get("time"), t["genus"], t.get("species"), t.get("qualifier") or "",
-             taxon_label(t), p.get("country") or "", p.get("region") or "", p.get("place") or "",
-             lat, lon, geo_src, p.get("temp"), p.get("wind"), p.get("weather"),
-             1 if p.get("indoor") else 0, p.get("protected"), source,
-             t.get("raw") if t.get("raw") and t.get("raw") != taxon_label(t) else None, t.get("check")), commit=True)
-        n += 1
-    await execute_db(bot, "INSERT INTO swarm_scanned (message_id, status) VALUES (?,?) "
-                          "ON CONFLICT(message_id) DO UPDATE SET status=excluded.status, scanned_at=datetime('now')",
-                     (mid, "ok" if n else "none"), commit=True)
-    return n
+    taxa = p.get("taxa") or []
+    posted = posted_utc.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    sql_ins = ("INSERT OR IGNORE INTO swarm_reports (message_id, author_id, posted_at, flight_date, flight_time, "
+               "genus, species, qualifier, label, country, region, place, lat, lon, geo_src, temp_c, wind, weather, "
+               "indoor, protected, source, raw_label, taxon_check, " + ", ".join(_W_COLS) + ") "
+               "VALUES (" + ",".join("?" * (23 + len(_W_COLS))) + ")")
+
+    def _tx(conn) -> int:
+        old = {}
+        for r in conn.execute("SELECT genus, flight_date, flight_time, lat, lon, " + ", ".join(_W_COLS) +
+                              " FROM swarm_reports WHERE message_id=? AND w_state IS NOT NULL", (mid,)):
+            old[(r["genus"], r["flight_date"], r["flight_time"], r["lat"], r["lon"])] = tuple(r[c] for c in _W_COLS)
+        conn.execute("DELETE FROM swarm_reports WHERE message_id=?", (mid,))
+        n = 0
+        for t in taxa:
+            w = old.get((t["genus"], p.get("date"), p.get("time"), lat, lon), (None,) * len(_W_COLS))
+            conn.execute(sql_ins, (
+                mid, str(author_id) if author_id else None, posted,
+                p.get("date"), p.get("time"), t["genus"], t.get("species"), t.get("qualifier") or "",
+                taxon_label(t), p.get("country") or "", p.get("region") or "", p.get("place") or "",
+                lat, lon, geo_src, p.get("temp"), p.get("wind"), p.get("weather"),
+                1 if p.get("indoor") else 0, p.get("protected"), source,
+                t.get("raw") if t.get("raw") and t.get("raw") != taxon_label(t) else None, t.get("check"), *w))
+            n += 1
+        conn.execute("INSERT INTO swarm_scanned (message_id, status) VALUES (?,?) "
+                     "ON CONFLICT(message_id) DO UPDATE SET status=excluded.status, scanned_at=datetime('now')",
+                     (mid, "ok" if n else "none"))
+        return n
+
+    return await execute_tx_fn(bot, _tx)
 
 
 _COUNTRY_WORDS = {"deutschland", "germany", "de", "brd", "österreich", "oesterreich", "austria", "at",
@@ -626,6 +643,8 @@ def comment_of(p: dict, prevs: list[dict], free: bool) -> dict | None:
         if is_comment(p, prev, free):
             return prev
     return None
+
+
 
 
 async def remove(bot, message_id) -> None:

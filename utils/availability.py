@@ -226,7 +226,13 @@ def _hard_split_entry(entry: str, max_length: int) -> list[str]:
 
 def split_availability_messages(entries: list[str], max_length: int = 2000) -> list[str]:
     """Teilt eine Liste von Availability-Einträgen in Discord-taugliche Chunks (jeder <= max_length)."""
-    chunks, current, current_len = [], [], 0
+    return split_availability_messages_mapped(entries, max_length)[0]
+
+
+def split_availability_messages_mapped(entries: list[str], max_length: int = 2000) -> tuple[list[str], list[int]]:
+    """Wie split_availability_messages, zusätzlich je Eintrag der Index des Chunks, in dem er
+    ENDET (ein Eintrag ist erst zugestellt, wenn alle Chunks bis dahin gesendet sind)."""
+    chunks, current, current_len, last = [], [], 0, []
     for entry in entries:
         for part in _hard_split_entry(entry, max_length):
             part_len = len(part) + 2
@@ -235,9 +241,10 @@ def split_availability_messages(entries: list[str], max_length: int = 2000) -> l
                 current, current_len = [], 0
             current.append(part)
             current_len += part_len
+        last.append(len(chunks))
     if current:
         chunks.append("\n\n".join(current))
-    return chunks
+    return chunks, last
 
 
 # Cache: shops_data.json wird nur bei geänderter Datei (mtime+Größe) neu geparst.

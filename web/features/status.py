@@ -29,12 +29,16 @@ from config import VERSION
 from utils.web_keys import BOT_KEY
 from utils.health import _collect_health, _system_metrics
 from web.core.render import _render
-from web.core.security import _admin_guard, _csrf_token, _safe_local_redirect
+from web.core.security import _admin_guard, _csrf_token, _hmac, _ip, _rate, _safe_local_redirect
+
+RATE_STATUS_PER_MIN = 120          # je IP: Status-Polling alle 5 s = 12/min pro offenem Tab
 
 
 async def h_status_json(req):
     """Nur die Health-Daten als JSON – fürs 5-Sekunden-Polling des Status-Bereichs
     (der Rest der Seite wird NICHT neu geladen)."""
+    if not _rate("status:" + _hmac("st", _ip(req)), RATE_STATUS_PER_MIN, 60):
+        raise web.HTTPTooManyRequests(text="rate limited")
     overall, sections = await _collect_health(req.app[BOT_KEY], pick_lang(req))
     return web.json_response(
         {"overall": overall, "version": VERSION, "sections": sections,
@@ -47,6 +51,8 @@ async def h_status_detail(req):
     """Vorfall-Historie eines Health-Checks (Kachel-Klick). Zeigt die letzten 10
     'nicht OK'-Phasen; Admins können je Vorfall eine Notiz hinterlegen."""
     key = req.match_info["key"]
+    if not _rate("status:" + _hmac("st", _ip(req)), RATE_STATUS_PER_MIN, 60):
+        raise web.HTTPTooManyRequests(text="rate limited")
     try:
         _, sections = await _collect_health(req.app[BOT_KEY], pick_lang(req))
         current = next((c for sec in sections for c in sec["checks"] if c["name"] == key), None)

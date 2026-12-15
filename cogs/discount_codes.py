@@ -47,6 +47,7 @@ Gültigkeit (Zustand eines Codes):
   • /codes_rescan         → (Admin) Kanal nach neuen Nachrichten scannen
 """
 import re
+import unicodedata
 import asyncio
 import logging
 from datetime import date, datetime, timedelta, timezone
@@ -148,6 +149,39 @@ def _shop_label(shopmap: dict, shop: str | None, url: str | None) -> str:
         return shopmap.get(dom) or dom
     s = (shop or "").strip()
     return s if (s and s != "?") else "?"
+
+
+# Echte Rabattcodes: kurzes Token ohne Leerzeichen, Links oder Markdown
+_CODE_RE = re.compile(r"[\w\-.%!€$+&]{2,32}")      # ohne * und # (kein Markdown in Bot-Antworten)
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# Domain-Erkennung für Codes. Eine Liste von Endungen ist nie vollständig (.cc, .dev, .zip …),
+# deshalb gilt für Codes mit Punkt: nur ohne Kleinbuchstaben (SAVE.IT, ANT.SALE, FREE.TO ja;
+# Evil.co, shop.dev, Min.Bestellwert nein). Zusätzlich bleiben großgeschriebene Codes mit
+# gängiger Domain-Endung verboten (SAVE10.DE, SHOP.COM).
+_TLDS = ("com|de|at|ch|li|net|org|eu|io|info|biz|shop|store|online|site|app|link|xyz|top|"
+         "ly|gg|ru|cn|nl|fr|pl|cz|uk|tk|ml|ga|cf|gq")
+_DOMAIN_RE = re.compile(r"(?i)\b(?:[\w-]+\.)+(?:" + _TLDS + r")\b(?:/\S*)?")     # evil.com, SAVE10.DE
+# Freitext (Rabatt, Mindestbestellwert): Domains mit gängiger oder oft missbrauchter Endung
+# entfernen – aber normale Wörter wie „25.Oktober“ oder „1.Bestellung“ stehen lassen.
+_TEXT_TLDS = (_TLDS + "|it|to|me|co|us|be|es|cc|dev|zip|mov|club|live|life|fun|lol|buzz|win|vip|"
+              "work|page|pw|ws|sh|so|bio|gift|sale|deals|click|cam|icu|su|tv|ai|gl|ink|pro|xn--[a-z0-9-]+")
+_TEXT_DOMAIN = r"\b(?:[\w-]+\.)+(?:" + _TEXT_TLDS + r")\b(?::\d+)?(?:/\S*)?"
+_URL_MD_RE = re.compile(r"(?i)https?://\S+|www\.\S+|" + _TEXT_DOMAIN + r"|[\[\]()<>`*_~|#]")
+_ZW = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad"))      # unsichtbare Zeichen
+
+
+def _code_ok(code: str) -> bool:
+    """Plausibler Rabattcode: kurzes Token, kein Markdown, keine Domain."""
+    if not code or not _CODE_RE.fullmatch(code) or _DOMAIN_RE.search(code):
+        return False
+    return "." not in code or not any(ch.islower() for ch in code)
+
+
+def _plain(v) -> str:
+    """Freitext (Rabatt, Mindestbestellwert) ohne Links/Markdown, kurz."""
+    t = unicodedata.normalize("NFKC", str(v or "")[:500]).translate(_ZW)
+    t = t.replace("\u3002", ".").replace("\uff61", ".")         # „。“/„｡“ als Punkt behandeln
+    return " ".join(_URL_MD_RE.sub(" ", t).split())[:40]
 
 
 _PLACEHOLDER = {"?", "unbekannt", "unknown", "shopname", "shop", "n/a", "-", "none", ""}
@@ -341,10 +375,15 @@ class DiscountCodesCog(commands.Cog, name="DiscountCodes"):
                 # Plausibilitätsfilter: echte Rabattcodes sind kurze Tokens ohne
                 # Leerzeichen. So fliegen KI-Fehlparses wie "KEIN VERSAND" o. Ä. raus.
                 _code = (c.get("code") or "").strip()
-                if not _code or (" " in _code) or len(_code) > 32:
+                if not _code_ok(_code):
                     logger.info("🏷️ Code verworfen (unplausibel): %r", _code)
                     continue
                 c["code"] = _code
+                # Freitext-Felder säubern: landen später in KI-Antworten (keine Links/Anweisungen)
+                c["discount"] = _plain(c.get("discount"))
+                c["min_order"] = _plain(c.get("min_order")) or None
+                c["valid_from"] = c.get("valid_from") if _DATE_RE.fullmatch(str(c.get("valid_from") or "")) else None
+                c["valid_until"] = c.get("valid_until") if _DATE_RE.fullmatch(str(c.get("valid_until") or "")) else None
                 c["shop"], c["shop_url"] = await self._fill_shop(
                     c.get("shop", ""), c.get("shop_url", ""), getattr(anchor.author, "name", ""))
                 # Kurzlinks (share.google, bit.ly, …) und Google-Weiterleitungen
@@ -356,13 +395,13 @@ class DiscountCodesCog(commands.Cog, name="DiscountCodes"):
                     self.bot,
                     """INSERT OR IGNORE INTO discount_codes
                        (message_id, shop, shop_url, code, discount, valid_from,
-                        valid_until, is_permanent, min_order, message_date, author)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        valid_until, is_permanent, min_order, message_date, author, author_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         mid, c["shop"], shop_url, c["code"], c["discount"],
                         c["valid_from"], c["valid_until"], 1 if c["permanent"] else 0,
                         c["min_order"], anchor.created_at.strftime("%Y-%m-%d %H:%M"),
-                        getattr(anchor.author, "name", ""),
+                        getattr(anchor.author, "name", ""), str(getattr(anchor.author, "id", "") or ""),
                     ),
                     commit=True,
                 )

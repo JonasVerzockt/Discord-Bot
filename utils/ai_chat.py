@@ -335,15 +335,27 @@ async def list_available_models() -> Optional[set[str]]:
 # ── Betreiber-Schalter: KI-Chat an/aus (Discord + Board) ──────────────────────
 
 _CHAT_ENABLED_LAST = [True]
+_CHAT_ENABLED_AT = [-1e9, None]            # monotonic Zeit des letzten DB-Lesens, DB-Datei
+_CHAT_GEN = [0]                            # erhöht bei jedem Setzen: alte Lesungen verwerfen
+_CHAT_LOCK = threading.Lock()
 
 
 def chat_enabled() -> bool:
     """KI-Chat eingeschaltet? Standard an (auch wenn die Tabelle noch fehlt). Bei einem
-    DB-Fehler (z. B. gesperrt) gilt der zuletzt gelesene Wert – ein Aus bleibt also aus."""
+    DB-Fehler (z. B. gesperrt) gilt der zuletzt gelesene Wert – ein Aus bleibt also aus.
+    Höchstens alle 60 s aus der DB (wird auch im Event-Loop aufgerufen; geschrieben wird
+    der Schalter nur über set_chat_enabled in diesem Prozess)."""
+    import time as _t
+    if _CHAT_ENABLED_AT[1] == str(cfg.DB_FILE) and _t.monotonic() - _CHAT_ENABLED_AT[0] < 60:
+        return _CHAT_ENABLED_LAST[0]
+    gen = _CHAT_GEN[0]
     try:
         with _db() as con:
             row = con.execute("SELECT value FROM bot_flags WHERE key='ai_chat_enabled'").fetchone()
-        _CHAT_ENABLED_LAST[0] = row is None or row[0] != "0"
+        with _CHAT_LOCK:
+            if _CHAT_GEN[0] == gen:     # inzwischen umgeschaltet? Dann gilt der neue Wert
+                _CHAT_ENABLED_LAST[0] = row is None or row[0] != "0"
+                _CHAT_ENABLED_AT[0], _CHAT_ENABLED_AT[1] = _t.monotonic(), str(cfg.DB_FILE)
     except sqlite3.Error as e:
         if _missing_table(e):
             return True
@@ -358,7 +370,11 @@ def set_chat_enabled(on: bool, by: str = "") -> None:
                     "('ai_chat_enabled', ?, datetime('now'), ?) ON CONFLICT(key) DO UPDATE SET "
                     "value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
                     ("1" if on else "0", str(by) or None))
-    _CHAT_ENABLED_LAST[0] = bool(on)
+    import time as _t
+    with _CHAT_LOCK:
+        _CHAT_GEN[0] += 1
+        _CHAT_ENABLED_LAST[0] = bool(on)
+        _CHAT_ENABLED_AT[0], _CHAT_ENABLED_AT[1] = _t.monotonic(), str(cfg.DB_FILE)
     logger.info("🤖 [AI-Chat] vom Betreiber %s", "eingeschaltet" if on else "ausgeschaltet")
 
 

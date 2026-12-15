@@ -21,6 +21,7 @@ Aus cogs/board.py herausgelöst (5.0.0); Logik unverändert.
 """
 
 from aiohttp import web
+from utils.map_geodata import static_path
 from aiohttp.abc import AbstractAccessLogger
 
 from web.core.render import STATIC_DIR
@@ -75,7 +76,7 @@ async def h_static(req):
     name = req.match_info["name"]
     for fname, ct in _STATIC_FILES.items():
         if name == fname:
-            p = STATIC_DIR / fname          # Pfad aus Literal, nicht aus dem User-Wert
+            p = static_path(fname)          # Pfad aus Literal (data/static_gen bzw. static/), nie aus dem User-Wert
             if not p.is_file():
                 raise web.HTTPNotFound()
             return web.FileResponse(p, headers={"Cache-Control": "public, max-age=86400",

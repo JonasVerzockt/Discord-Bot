@@ -28,7 +28,8 @@ from utils.board_i18n import country_name, pick_lang, translate
 from config import DISCORD_INVITE_URL, MAP_ENABLED, MAP_MAX_ZOOM, VERSION
 
 from web.core.partners import _load_partners
-from web.core.render import _render, STATIC_DIR
+from web.core.render import _render
+from utils.map_geodata import static_path
 from web.core.security import (
     _aam_member, _contact_url, _hmac, _map_rate_ok, _member_csrf, _member_name,
 )
@@ -48,8 +49,8 @@ def _map_asset_v() -> str:
     """Cache-Busting für map.js/leaflet.js: Bot-Version + letzte Änderungszeit der Dateien.
     So holt der Browser nach einem Update sofort die neue Datei (statt bis zu 24 h Cache)."""
     try:
-        m = max(int((STATIC_DIR / f).stat().st_mtime) for f in ("map.js", "map_stats.js", "leaflet.js", "map_cities.json")
-                if (STATIC_DIR / f).is_file())
+        m = max(int(static_path(f).stat().st_mtime) for f in ("map.js", "map_stats.js", "leaflet.js", "map_cities.json")
+                if static_path(f).is_file())
     except ValueError:
         m = 0
     return f"{VERSION}.{m}"
@@ -216,7 +217,7 @@ async def h_map_pins(req):
             "region": geo.canon_region(r["country"], r["region_code"] or "", r["region_name"] or "")[1],
             "contact": bool(r["contact_ok"]),
             # Profil-Link NUR bei aktivem Opt-in "Kontakt über Discord" (nur für eingeloggte Mitglieder).
-            "contact_url": _contact_url(r["user_id"]) if r["contact_ok"] else "",
+            "contact_url": _contact_url(r["user_id"]) if (r["contact_ok"] and r["show_name"]) else "",
             "coarse": bool(r["coarse"]),             # Pin = Mitte des groben PLZ-Gebiets
             "also": [n for _c, _k, n in extras.get(r["user_id"], [])],   # „Auch aktiv in“
             "tags": map_tags.labels(tags.get(r["user_id"], []), lang),
@@ -266,7 +267,7 @@ async def h_map_list(req):
             "also": [n for _c, _k, n in extras.get(r["user_id"], [])],   # „Auch aktiv in“
             "contact": bool(r["contact_ok"]),
             # Profil-Link NUR bei aktivem Opt-in "Kontakt über Discord" (nur für eingeloggte Mitglieder).
-            "contact_url": _contact_url(r["user_id"]) if r["contact_ok"] else "",
+            "contact_url": _contact_url(r["user_id"]) if (r["contact_ok"] and r["show_name"]) else "",
             "tags": map_tags.labels(tags.get(r["user_id"], []), lang),
             "tag_codes": [c for c in tags.get(r["user_id"], []) if map_tags.is_valid(c)],
         })
@@ -295,7 +296,7 @@ async def h_map_stats(req):
     member = bool(me)
     rows = await execute_db(bot,
         "SELECT user_id, country, region_code, region_name, lat_fuzzed, lon_fuzzed, "
-        "show_entry, contact_ok, consent_at FROM map_entries", fetch=True) or []
+        "show_entry, show_name, contact_ok, consent_at FROM map_entries", fetch=True) or []
 
     # ── Kennzahlen ──
     by_country: dict = {}
@@ -316,8 +317,8 @@ async def h_map_stats(req):
         "member": member,
         "min": MAP_PUBLIC_MIN,
         "totals": {"keepers": _mask_num(total, member),
-                   "countries": len([c for c in by_country if c != "??"]),
-                   "regions": len(by_state), "events": len(evs)},
+                   "countries": _mask_num(len([c for c in by_country if c != "??"]), member),
+                   "regions": _mask_num(len(by_state), member), "events": len(evs)},
     }
 
     # ── Top-Regionen (5) ──
@@ -342,7 +343,9 @@ async def h_map_stats(req):
         k = str(r["consent_at"] or "")[:7]
         if k in per:
             per[k] += 1
-    out["growth"] = [{"month": k, "count": per[k]} for k in months]
+    # öffentlich erst ab MAP_PUBLIC_MIN je Monat (sonst ließe sich ablesen, wann jemand neu einträgt)
+    out["growth"] = [{"month": k, "count": per[k] if (member or per[k] >= MAP_PUBLIC_MIN) else 0}
+                     for k in months]
 
     # ── Ländervergleich DACH (+ International) ──
     comp = []
@@ -394,7 +397,7 @@ async def h_map_stats(req):
 
     # Kontaktbereitschaft (gesamt + eigene Region)
     own = next((r for r in rows if str(r["user_id"]) == str(me)), None)
-    contact_total = sum(1 for r in vis if r["contact_ok"])
+    contact_total = sum(1 for r in vis if r["contact_ok"] and r["show_name"])   # anonym = kein Kontakt
     out["contact"] = {"count": contact_total,
                       "pct": round(100 * contact_total / nvis) if nvis else 0}
     if own and own["country"] in _DACH and own["region_code"]:
@@ -403,7 +406,7 @@ async def h_map_stats(req):
                 and geo.canon_region(r["country"], r["region_code"] or "", "")[0] == orc]
         out["contact"]["region"] = {"name": "Liechtenstein" if own["country"] == "li" else orn,
                                     "keepers": len(same),
-                                    "count": sum(1 for r in same if r["contact_ok"])}
+                                    "count": sum(1 for r in same if r["contact_ok"] and r["show_name"])}
 
     # In deiner Nähe (Luftlinie zwischen den verschobenen Pins, ohne dich selbst).
     # Entfernungsringe statt kumuliert: jeder Halter zählt genau einmal (0–25, 25–50, 50–100 km).

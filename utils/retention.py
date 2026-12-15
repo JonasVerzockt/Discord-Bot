@@ -8,7 +8,12 @@ utils/retention.py – Aufbewahrungsfristen (täglicher Aufräumjob, cogs/tasks.
   discount_scanned              365 Tage (der Backfill liest nur die letzten 360 Tage)
   ai_chat_budget (Tageskosten)  2 Jahre (Jahressummen bleiben möglich)
   geocode_cache                 180 Tage
-  board_incidents (Board-DB)    1 Jahr (nur abgeschlossene Vorfälle)
+  board_incidents (Board-DB)    1 Jahr (nur abgeschlossene Vorfälle), board_alerts dazu
+  offer_alert_msgs              180 Tage
+  offer_deferred                30 Tage
+  fc_runs (Prognose-Läufe)      30 Tage
+  account_delete_retry          bleibt (offene Löschaufträge, von Hand erledigen)
+  *_seen ohne Beobachtung       sofort (Waisen)
 """
 import logging
 from datetime import datetime, timedelta, timezone
@@ -25,7 +30,24 @@ _RULES: list[tuple[str, str]] = [
     ("discount_scanned", "DELETE FROM discount_scanned WHERE scanned_at < datetime('now', '-365 days')"),
     ("ai_chat_budget",   "DELETE FROM ai_chat_budget WHERE date < date('now', '-2 years')"),
     ("geocode_cache",    "DELETE FROM geocode_cache WHERE created_at < datetime('now', '-180 days')"),
+    # Reaktions-Zuordnung zu Angebots-PNs: nach einem halben Jahr reagiert niemand mehr
+    ("offer_alert_msgs", "DELETE FROM offer_alert_msgs WHERE created_at < datetime('now', '-180 days')"),
+    # Prognose-Laufvermerke: werden nur für den laufenden Tag gelesen
+    ("fc_runs",          "DELETE FROM fc_runs WHERE day < date('now', '-30 days')"),
+    # Zurückgestellte Angebote (Nachtruhe/⏸️): nach 30 Tagen nicht mehr aktuell
+    # (aufgegebene Konto-Löschungen in account_delete_retry bleiben bewusst stehen: sie sind der
+    # Nachweis eines noch offenen Löschauftrags und werden von Hand erledigt)
+    ("offer_deferred",   "DELETE FROM offer_deferred WHERE created_at < datetime('now', '-30 days')"),
+    # „Schon gemeldet“-Zeilen von Personen ohne Beobachtung bzw. Benachrichtigung (Waisen)
+    ("user_species_watch_seen",
+     "DELETE FROM user_species_watch_seen WHERE user_id NOT IN (SELECT user_id FROM user_species_watch)"),
+    ("user_species_watch_variant_seen",
+     "DELETE FROM user_species_watch_variant_seen WHERE user_id NOT IN (SELECT user_id FROM user_species_watch)"),
+    ("user_seen_products",
+     "DELETE FROM user_seen_products WHERE user_id NOT IN (SELECT user_id FROM notifications)"),
 ]
+# swarm_scanned bleibt bewusst: cogs/swarm.py liest damit, welche alten Nachrichten schon
+# eingelesen sind – ohne die Zeilen würden sie (samt KI-Klärung) erneut verarbeitet.
 
 
 def _cutoff_day() -> str:
@@ -97,6 +119,15 @@ async def run_retention(bot) -> dict[str, int]:
             "DELETE FROM board_incidents WHERE ended_at IS NOT NULL AND ended_at < datetime('now', '-1 year')") or 0)
     except Exception:
         logger.error("🧹 Aufbewahrung board_incidents fehlgeschlagen", exc_info=True)
+    try:
+        from utils.board_db import board_exec
+        out["board_alerts"] = max(0, await board_exec(
+            "DELETE FROM board_alerts WHERE incident_id NOT IN (SELECT id FROM board_incidents)") or 0)
+    except Exception:
+        logger.error("🧹 Aufbewahrung board_alerts fehlgeschlagen", exc_info=True)
+    if out.get("offer_deferred"):
+        logger.warning("🧹 %d pausierte Angebots-Alarme (⏸️) nach 30 Tagen ohne Freigabe gelöscht",
+                       out["offer_deferred"])
     if any(out.values()):
         logger.info("🧹 Aufbewahrungsfristen: %s", ", ".join(f"{k} {v}" for k, v in out.items() if v))
     return out

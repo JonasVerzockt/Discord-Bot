@@ -403,8 +403,10 @@ class ShopAdminCog(commands.Cog, name="ShopAdmin"):
                 "SELECT shop_id, added_by, added_at, approved FROM ch_delivery_shops ORDER BY approved, added_at DESC",
                 fetch=True,
             )
-        except Exception:
-            rows = []
+        except Exception as e:
+            logger.error("❌ /ch_delivery list: %s", e, exc_info=True)
+            await ctx.respond(l10n.get("admin_error", lang, error=type(e).__name__), ephemeral=True)
+            return
         if not rows:
             await ctx.respond(l10n.get("ch_delivery_empty", lang), ephemeral=True)
             return

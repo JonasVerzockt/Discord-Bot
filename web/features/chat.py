@@ -114,9 +114,9 @@ async def h_chat_send(req):
     model = want if isinstance(want, str) and want in {m["id"] for m in models} else pre
     if prev:                                       # Fortsetzung: Modell des Verlaufs
         from utils.ai_chat import load_conversation_model
-        model = load_conversation_model(prev) or model
+        model = (await asyncio.to_thread(load_conversation_model, prev)) or model
     try:
-        set_user_model(int(uid), model)
+        await asyncio.to_thread(set_user_model, int(uid), model)
     except Exception:
         pass
     result = await chat(user_id=int(uid), user_message=msg, prev_bot_message_id=prev,
