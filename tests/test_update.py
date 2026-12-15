@@ -29,9 +29,15 @@ def _git(cwd, *args):
 
 class _FakeDiscord(BaseHTTPRequestHandler):
     calls: list = []
+    fail = False                     # True → Discord antwortet mit 500 (DM nicht zugestellt)
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+        if _FakeDiscord.fail:
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         _FakeDiscord.calls.append((self.path, body, self.headers.get("Authorization")))
         out = json.dumps({"id": "555"}).encode()
         self.send_response(200)
@@ -56,6 +62,7 @@ def env(tmp_path):
         "print('Vorabprüfung bestanden.' if ok else 'Cogs laden fehlgeschlagen: kaputt')\n"
         "sys.exit(0 if ok else 1)\n", encoding="utf-8")
     (work / "requirements.txt").write_text("paket==1.0\n", encoding="utf-8")
+    (work / "requirements.lock").write_text("paket==1.0 \\\n    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000\n", encoding="utf-8")
     (work / ".gitignore").write_text("data/\n.env\n", encoding="utf-8")
     _git(work, "add", "-A"); _git(work, "commit", "-qm", "start"); _git(work, "push", "-q", "origin", "main")
     _git(tmp_path, "clone", "-q", str(origin), str(deploy))
@@ -64,8 +71,8 @@ def env(tmp_path):
     (venv / "python").symlink_to(sys.executable)
     pip_log = tmp_path / "pip.log"
     (venv / "pip").write_text(
-        f"#!/bin/sh\necho \"$(cat requirements.txt)\" >> {pip_log}\n"
-        "grep -q kaputt requirements.txt && exit 1\nexit 0\n", encoding="utf-8")
+        f"#!/bin/sh\necho \"$(head -1 requirements.lock | cut -d' ' -f1)\" >> {pip_log}\n"
+        "grep -q kaputt requirements.lock && exit 1\nexit 0\n", encoding="utf-8")
     (venv / "pip").chmod(0o755)
     restarted = tmp_path / "restarted"
     _FakeDiscord.calls = []
@@ -91,7 +98,7 @@ def env(tmp_path):
         return _git(work, "rev-parse", "HEAD")
 
     yield dict(update=update, commit=commit, deploy=deploy, head=lambda: _git(deploy, "rev-parse", "HEAD"),
-               dm=_FakeDiscord.calls, pip_log=pip_log, rejected=deploy / "data" / ".update_rejected")
+               dm=_FakeDiscord.calls, pip_log=pip_log, rejected=deploy / ".git" / "aam_update_rejected")
     srv.shutdown()
 
 
@@ -130,11 +137,25 @@ def test_broken_update_rolls_back_and_notifies_once(env):
 
 def test_failed_pip_restores_old_packages(env):
     old = env["head"]()
-    env["commit"]("neue pakete", {"requirements.txt": "paket==kaputt\n"})
+    env["commit"]("neue pakete", {"requirements.txt": "paket==kaputt\n",
+                                   "requirements.lock": "paket==kaputt \\\n    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000\n"})
     code, out, restarted = env["update"]()
     assert code == 1 and not restarted and env["head"]() == old
     log = env["pip_log"].read_text().splitlines()
     assert log == ["paket==kaputt", "paket==1.0"]               # neu versucht, dann alt wiederhergestellt
+
+
+def test_lock_mismatch_aborts_without_unhashed_install(env):
+    """Passt requirements.lock nicht (z. B. Dependabot ohne Lock-Update), wird NICHT ohne
+    Hash-Prüfung installiert: Rollback + PN, pip läuft nicht."""
+    old = env["head"]()
+    bad = env["commit"]("nur requirements", {"requirements.txt": "paket==2.0\n"})
+    code, out, restarted = env["update"]()
+    assert code == 1 and not restarted and env["head"]() == old
+    assert not env["pip_log"].exists() or "paket==2.0" not in env["pip_log"].read_text()
+    assert "requirements.lock passt nicht" in out
+    assert env["rejected"].read_text().strip() == bad
+    assert any("abgelehnt" in (c[1] or {}).get("content", "") for c in env["dm"])
 
 
 def test_dm_can_be_disabled(env):
@@ -161,3 +182,39 @@ def test_local_changes_notify_owner_once(env):
     env["update"]()                                              # Cron-Lauf 5 Minuten später
     msgs = [c[1]["content"] for c in env["dm"] if c[0].endswith("/messages")]
     assert len(msgs) == 1 and "uncommittete" in msgs[0] and "abgebrochen" in msgs[0]
+
+
+def test_failed_package_restore_is_in_owner_dm(env):
+    """Lassen sich die alten Pakete nicht wiederherstellen, steht das in der PN."""
+    pip = env["pip_log"].parent / "venv" / "bin" / "pip"
+    pip.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    env["commit"]("neue pakete", {"requirements.txt": "paket==2.0\n",
+                                   "requirements.lock": "paket==2.0 \\\n    --hash=sha256:" + "0" * 64 + "\n"})
+    code, _out, restarted = env["update"]()
+    assert code == 1 and not restarted
+    texts = [(c[1] or {}).get("content", "") for c in env["dm"]]
+    assert any("NICHT wiederhergestellt" in t for t in texts), texts
+
+
+def test_undelivered_dm_is_resent_next_run(env):
+    """Kommt die Ablehnungs-PN nicht an, wird sie beim nächsten Lauf nachgeholt."""
+    pending = env["deploy"] / ".git" / "aam_update_pending_dm"
+    env["commit"]("kaputt", {"BROKEN": "x"})
+    _FakeDiscord.fail = True
+    try:
+        code, _out, _r = env["update"]()
+    finally:
+        _FakeDiscord.fail = False
+    assert code == 1 and pending.exists()
+    env["update"]()
+    assert not pending.exists()
+    assert any("nachgeholt" in (c[1] or {}).get("content", "") for c in env["dm"])
+
+
+def test_alert_file_blocks_deploy(env):
+    alert = env["deploy"] / ".git" / "aam_update_alert"
+    alert.write_text("x\n", encoding="utf-8")
+    env["commit"]("neu", {"neu.txt": "1"})
+    old = env["head"]()
+    code, out, restarted = env["update"]()
+    assert code == 1 and not restarted and env["head"]() == old and "gesperrt" in out

@@ -56,6 +56,71 @@ logger = logging.getLogger(__name__)
 
 _OK = "✅"
 _ALERT_WINDOW_H = 12
+_AI_FAILS: dict[str, int] = {}       # message_id → fehlgeschlagene KI-Klärungen (nur im Speicher)
+_FC_TRIES: dict[tuple, int] = {}     # (Tag, Slot) → Versuche des Prognose-Laufs
+_FC_SKIP_LOGGED: dict[str, str] = {}  # Tag, an dem „Abend-PNs entfallen“ schon geloggt wurde
+_FC_MAX_TRIES = 6                    # ≈ 1 Stunde (Lauf alle 10 Minuten), danach bleibt die alte Prognose
+
+
+async def _finish_slot(bot, day: str, slot: int, tries: int, res, now) -> None:
+    """Prognose-Slot abschließen: erledigt erst mit Daten oder nach _FC_MAX_TRIES Versuchen;
+    beim 18-Uhr-Slot „aufgegeben“ vermerken bzw. nach späterem Erfolg wieder aufheben."""
+    key = (day, slot)
+    ok = bool(res and res.get("ok_points"))
+    # „aufgegeben“ VOR „erledigt“ vermerken: bricht dazwischen etwas ab, gehen
+    # keine Abend-PNs mit alter Prognose raus.
+    flag_ok = True
+    if not ok and tries >= _FC_MAX_TRIES and slot == 18:
+        try:
+            await execute_db(bot, "INSERT INTO bot_flags (key, value, updated_by) "
+                                       "VALUES ('fc_failed_18', ?, 'forecast_loop') "
+                                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                                       "updated_at=datetime('now')", (day,), commit=True)
+        except Exception as e:
+            flag_ok = False      # nicht „erledigt“ setzen → nächster Lauf vermerkt erneut
+            logger.error("🔮 Vermerk „18-Uhr-Lauf aufgegeben“ fehlgeschlagen: %s", e)
+    elif ok and slot == 18:
+        # ein später doch erfolgreicher Lauf hebt „aufgegeben“ wieder auf
+        try:
+            await execute_db(bot, "UPDATE bot_flags SET value='', updated_at=datetime('now') "
+                                       "WHERE key='fc_failed_18' AND value=?", (day,), commit=True)
+        except Exception as e:
+            flag_ok = False      # sonst blieben die Abend-PNs trotz frischer Prognose aus
+            logger.error("🔮 Vermerk „18-Uhr-Lauf aufgegeben“ nicht aufgehoben: %s", e)
+    try:
+        if (ok or tries >= _FC_MAX_TRIES) and flag_ok:
+            _FC_TRIES.pop(key, None)
+            await execute_db(bot, "INSERT OR IGNORE INTO fc_runs (day, slot) VALUES (?,?)",
+                             (day, slot), commit=True)
+    except Exception as e:
+        logger.error("🔮 Prognose-Lauf %s Uhr: Erledigt-Vermerk fehlgeschlagen: %s", slot, e)
+    if ok and slot == 18 and now.hour >= 21:
+        logger.warning("🔮 18-Uhr-Lauf erst nach 21 Uhr fertig – Abend-PNs und Post "
+                       "entfallen heute")
+    if ok:
+        pts, okp = res.get("points") or 0, res.get("ok_points") or 0
+        if pts and okp < pts / 2:
+            logger.warning("🔮 Prognose-Lauf %s Uhr nur teilweise: Wetter für %d von %d Punkten",
+                           slot, okp, pts)
+        logger.info("🔮 Prognose-Lauf %s Uhr: %s", slot, res)
+    elif tries >= _FC_MAX_TRIES:
+        logger.error("🔮 Prognose-Lauf %s Uhr nach %d Versuchen ohne Ergebnis aufgegeben "
+                     "(alte Prognose bleibt): %s", slot, tries, res or "Fehler")
+    else:
+        logger.warning("🔮 Prognose-Lauf %s Uhr ohne Ergebnis (Versuch %d/%d, "
+                       "nächster in 10 Minuten): %s", slot, tries, _FC_MAX_TRIES,
+                       res or "Fehler")
+
+
+def _pick_slot(slots, done: set, hour: int) -> tuple[int | None, list[int]]:
+    """(Slot, der jetzt laufen soll, ältere offene Slots, die überholt sind).
+    Es läuft immer der jüngste fällige Slot, solange er offen ist – auch nach seiner Stunde
+    (Neustart, verspäteter Lauf). Ältere offene Slots werden nur noch als erledigt markiert."""
+    due = [h for h in slots if h <= hour]
+    if not due:
+        return None, []
+    latest = due[-1]
+    return (None if latest in done else latest), [h for h in due[:-1] if h not in done]
 
 
 async def _ac_taxon_ref(ctx: discord.AutocompleteContext):
@@ -548,10 +613,21 @@ class Swarm(commands.Cog):
                         lat, lon, gsrc = prev["lat"], prev["lon"], "inherit"
                         need_place = False
             uncertain = [t["raw"] for t in taxa if t.get("check") == "unknown"]
+            ai, ai_done = None, not R.ai_available()     # ohne KI: nichts mehr zu klären
             if (need_place or uncertain) and R.ai_available():
                 ai = await asyncio.to_thread(R.ai_resolve, S._clean(m.content, _roles(m)), await self._context(m),
                                              b["flight_date"], need_place, uncertain)
                 p["taxa"] = R.apply_ai_taxa(taxa, ai)
+                if ai is not None:
+                    ai_done = True
+                    _AI_FAILS.pop(mid, None)
+                else:                                   # KI-Fehler: bis zu 3 Läufe später erneut
+                    _AI_FAILS[mid] = _AI_FAILS.get(mid, 0) + 1
+                    ai_done = _AI_FAILS[mid] >= 3
+                    if ai_done:
+                        _AI_FAILS.pop(mid, None)
+                        logger.warning("🐜 KI-Klärung für Meldung %s nach 3 Versuchen aufgegeben – "
+                                       "unklare Taxa bleiben „unklar“", mid)
                 ap = R.ai_place(ai) if need_place else None
                 if ap and ap["country"]:
                     p.update(place=ap["place"] or p["place"], country=ap["country"], region=ap["region"])
@@ -563,7 +639,7 @@ class Swarm(commands.Cog):
                             lat, lon = g["lat"], g["lon"]
                             p["region"] = p["region"] or g.get("region") or ""
             for t in p["taxa"]:
-                if t.get("check") == "unknown":
+                if t.get("check") == "unknown" and ai_done:
                     t["check"] = "unknown_ai"          # nicht erneut versuchen
             if need_place:
                 h = await R.home_region(self.bot, b["author_id"]) if not p.get("place") else None
@@ -964,17 +1040,37 @@ class Swarm(commands.Cog):
                     await FC.train_models(self.bot)                   # wöchentlich mit neuen Meldungen
                 if not in_season:
                     return
-                slot = next((h for h in FC.RUN_SLOTS if h == now.hour), None)
+                # Jüngster fälliger Slot (auch nach Neustart oder verspätetem Lauf); ältere offene Slots
+                # gelten als überholt. Versuche zählen nur im Speicher – nach einem Neustart neu ab 1.
+                for k in [k for k in _FC_TRIES if k[0] != day]:
+                    _FC_TRIES.pop(k, None)
+                done_rows = await execute_db(self.bot, "SELECT slot FROM fc_runs WHERE day=?", (day,), fetch=True) or []
+                slot, overdue = _pick_slot(FC.RUN_SLOTS, {int(r["slot"]) for r in done_rows}, now.hour)
+                for h in overdue:
+                    _FC_TRIES.pop((day, h), None)
+                    if await execute_db(self.bot, "INSERT OR IGNORE INTO fc_runs (day, slot) VALUES (?,?)",
+                                        (day, h), commit=True):
+                        logger.warning("🔮 Prognose-Lauf %s Uhr verpasst (überholt durch späteren Slot)", h)
                 if slot is not None:
-                    done = await execute_db(self.bot, "SELECT 1 FROM fc_runs WHERE day=? AND slot=?", (day, slot), fetch=True)
-                    if not done:
-                        await execute_db(self.bot, "INSERT OR IGNORE INTO fc_runs (day, slot) VALUES (?,?)", (day, slot),
-                                         commit=True)
+                    # Erledigt erst mit Daten (oder nach _FC_MAX_TRIES Versuchen); sonst nächster
+                    # 10-Minuten-Lauf erneut – auch wenn der Lauf ohne Exception „leer“ endet.
+                    key = (day, slot)
+                    tries = _FC_TRIES[key] = _FC_TRIES.get(key, 0) + 1
+                    res = None
+                    try:
                         res = await FC.run_forecast(self.bot)
-                        logger.info("🔮 Prognose-Lauf %s Uhr: %s", slot, res)
+                    finally:
+                        await _finish_slot(self.bot, day, slot, tries, res, now)
                 if 18 <= now.hour < 21:
                     last = await execute_db(self.bot, "SELECT 1 FROM fc_runs WHERE day=? AND slot=18", (day,), fetch=True)
-                    if last:
+                    failed = await execute_db(self.bot, "SELECT 1 FROM bot_flags WHERE key='fc_failed_18' AND value=?",
+                                              (day,), fetch=True)
+                    if last and failed:
+                        if _FC_SKIP_LOGGED.get("day") != day:
+                            _FC_SKIP_LOGGED["day"] = day
+                            logger.warning("🔮 18-Uhr-Lauf aufgegeben – Abend-PNs und Post entfallen heute "
+                                           "(keine aktuelle Prognose)")
+                    elif last:
                         tomorrow = (now.date() + timedelta(days=1)).isoformat()
                         await self._forecast_dms(tomorrow)
                         if SWARM_FORECAST_POST:
@@ -1048,9 +1144,9 @@ class Swarm(commands.Cog):
         if ch is None:
             return
         items = FC.condense(await FC.by_region(self.bot, day, 3), 6, 5)
-        await execute_db(self.bot, "INSERT OR IGNORE INTO fc_posts (day, message_id) VALUES (?,?)",
-                         (day, None), commit=True)
         if not items:
+            await execute_db(self.bot, "INSERT OR IGNORE INTO fc_posts (day, message_id) VALUES (?,?)",
+                             (day, None), commit=True)
             return
         lang = await get_guild_lang(self.bot, ch.guild.id) if getattr(ch, "guild", None) else "de"
         d = date.fromisoformat(day)
@@ -1058,11 +1154,22 @@ class Swarm(commands.Cog):
                           description=l10n.get("fc_post_intro", lang) + "\n" + "\n".join(self._fc_lines(items, lang, show_level=False)) +
                           "\n\n" + l10n.get("fc_post_outro", lang))
         e.set_footer(text=l10n.get("fc_post_footer", lang) + (f" · {BOARD_PUBLIC_URL}/schwarmflug" if BOARD_PUBLIC_URL else ""))
+        # Vor dem Senden vormerken: scheitert danach nur das Speichern der ID, kommt kein Doppelpost.
+        await execute_db(self.bot, "INSERT OR IGNORE INTO fc_posts (day, message_id) VALUES (?,?)",
+                         (day, None), commit=True)
         try:
             msg = await ch.send(embed=e)
+        except discord.Forbidden as ex:
+            logger.warning("🔮 Prognose-Post nicht erlaubt (fehlende Rechte im Kanal) – heute kein Post: %s", ex)
+            return
+        except Exception as ex:                    # HTTP-Fehler, Timeout …: Vormerkung zurücknehmen
+            await execute_db(self.bot, "DELETE FROM fc_posts WHERE day=? AND message_id IS NULL", (day,), commit=True)
+            logger.warning("🔮 Prognose-Post fehlgeschlagen (nächster Versuch in 10 Minuten bis 21 Uhr): %s", ex)
+            return
+        try:
             await execute_db(self.bot, "UPDATE fc_posts SET message_id=? WHERE day=?", (str(msg.id), day), commit=True)
-        except discord.HTTPException as ex:
-            logger.warning("🔮 Prognose-Post fehlgeschlagen: %s", ex)
+        except Exception as ex:
+            logger.warning("🔮 Prognose-Post gesendet, ID nicht gespeichert: %s", ex)
 
     @discord.slash_command(name="swarm_season_reset",
                            description="🔒 [Admin] Show the nuptial flight season start and discard a wrong one",

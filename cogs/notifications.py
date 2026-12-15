@@ -46,7 +46,7 @@ from utils.availability import (
     expand_regions,
     load_shop_data,
     format_rating,
-    split_availability_messages,
+    split_availability_messages_mapped,
     available_variants,
 )
 from utils.currency import ensure_rates, format_price
@@ -235,8 +235,9 @@ class NotificationsCog(commands.Cog, name="Notifications"):
                         vlines += "\n" + l10n.get("availability_variants_more", lang, count=extra)
                     entry += "\n" + l10n.get("availability_variants", lang, variants=vlines)
                 entries.append(entry)
-            chunks = split_availability_messages(entries, max_length=4000)
+            chunks, ends = split_availability_messages_mapped(entries, max_length=4000)
 
+            sent, partial = 0, False
             try:
                 last_idx = len(chunks) - 1
                 for i, chunk in enumerate(chunks):
@@ -247,24 +248,38 @@ class NotificationsCog(commands.Cog, name="Notifications"):
                     await user.send(
                         embed=discord.Embed(description=chunk, color=EMBED_COLOR), view=view
                     )
-            except discord.Forbidden:
-                # Hinweis im Server höchstens einmal am Tag, nicht bei jedem 5-Minuten-Lauf
-                key = (str(user_id), species, regions)
-                now = asyncio.get_running_loop().time()
-                if now - self._dm_blocked_ping.get(key, -1e12) >= _DM_BLOCKED_PING_EVERY_S:
-                    self._dm_blocked_ping[key] = now
-                    await self._handle_dm_failure(user_id, species, regions, lang)
-                return None
+                    sent += 1
             except discord.HTTPException as e:
-                logger.error("❌ Verfügbarkeits-DM (%s) fehlgeschlagen: %s", species, e)
-                return None
+                if sent:
+                    # Ein Teil ist angekommen: nur diese Produkte gelten als gesehen, die
+                    # Benachrichtigung bleibt aktiv → der Rest kommt beim nächsten Lauf.
+                    partial = True
+                    logger.warning("⚠️ Verfügbarkeits-DM (%s) nur teilweise gesendet (%d/%d Teile), "
+                                   "Rest beim nächsten Lauf: %s", species, sent, len(chunks), e)
+                elif isinstance(e, discord.Forbidden):
+                    # Hinweis im Server höchstens einmal am Tag, nicht bei jedem 5-Minuten-Lauf
+                    key = (str(user_id), species, regions)
+                    now = asyncio.get_running_loop().time()
+                    if now - self._dm_blocked_ping.get(key, -1e12) >= _DM_BLOCKED_PING_EVERY_S:
+                        self._dm_blocked_ping[key] = now
+                        await self._handle_dm_failure(user_id, species, regions, lang)
+                    return None
+                else:
+                    logger.error("❌ Verfügbarkeits-DM (%s) fehlgeschlagen: %s", species, e)
+                    return None
             self._dm_blocked_ping.pop((str(user_id), species, regions), None)
 
-            # Gesehene Produkte aktualisieren (gebuendelt)
+            # Gesehene Produkte aktualisieren (gebuendelt) – nur tatsächlich zugestellte
+            # (entries[0] ist die Überschrift, entries[k + 1] gehört zu sorted_products[k]).
+            delivered = [p for k, p in enumerate(sorted_products) if ends[k + 1] < sent]
+            if partial and not delivered and sorted_products:
+                # Überlanger erster Eintrag über mehrere Teile: als gesehen werten,
+                # sonst käme derselbe Anfang alle 5 Minuten erneut.
+                delivered = sorted_products[:1]
             await execute_many(
                 self.bot,
                 "INSERT OR IGNORE INTO user_seen_products (user_id, product_id) VALUES (?, ?)",
-                [(user_id, str(p["id"])) for p in new_products],
+                [(user_id, str(p["id"])) for p in delivered],
             )
             # Seen-Pruning NUR innerhalb dieser Art: gesehene Produkte dieser Art,
             # die nicht mehr lagernd sind, entfernen (damit erneut alarmiert wird,
@@ -279,6 +294,8 @@ class NotificationsCog(commands.Cog, name="Notifications"):
                 [(user_id, pid) for pid in stale_ids],
             )
 
+            if partial:
+                return None
             await execute_db(
                 self.bot,
                 """UPDATE notifications SET status='completed', notified_at=CURRENT_TIMESTAMP
@@ -698,7 +715,7 @@ class NotificationsCog(commands.Cog, name="Notifications"):
                 """SELECT COUNT(*) AS total,
                           COUNT(DISTINCT shop_name) AS shops,
                           GROUP_CONCAT(DISTINCT shop_name) AS shop_names,
-                          MIN(created_at) AS oldest
+                          MIN(added_at) AS oldest
                    FROM user_price_tracking WHERE user_id=?""",
                 (str(ctx.author.id),), fetch=True,
             )

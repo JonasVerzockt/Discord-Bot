@@ -82,7 +82,8 @@ PEAK_SHARE = 0.25                         # Hauptflugzeit: Wochen mit mind. eine
 FEW_TEST_POS = 20                         # weniger Flugtage in den Testjahren → Kennzahl unsicher
 FEATS = ("season", "temp", "temp2", "hum", "dew", "rain24", "rain48", "rain72", "dp12", "wind", "cloud",
          "rad", "tmax", "soil_t", "soil_m", "act")
-STATIC = Path(__file__).resolve().parent.parent / "static"
+_DEFAULT_STATIC = Path(__file__).resolve().parent.parent / "static"
+STATIC = _DEFAULT_STATIC          # Tests/Prüfungen dürfen einen eigenen Ordner setzen
 _UA = {"User-Agent": "AAM-Discord-Bot (Schwarmflug-Prognose)"}
 
 
@@ -200,7 +201,12 @@ def _polys() -> list:
     out = []
     for f in ("de_bundeslaender", "at_bundeslaender", "ch_kantone", "li_land"):
         try:
-            gj = json.loads((STATIC / f"{f}.geojson").read_text(encoding="utf-8"))
+            if STATIC == _DEFAULT_STATIC:      # Standard: heruntergeladene Umrisse (data/static_gen bzw. static/)
+                from utils.map_geodata import static_path
+                src = static_path(f"{f}.geojson")
+            else:
+                src = STATIC / f"{f}.geojson"
+            gj = json.loads(src.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         for ft in gj.get("features", []):

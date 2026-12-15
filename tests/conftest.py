@@ -34,3 +34,18 @@ def pytest_configure(config):
     # Veraltete naive UTC-Aufrufe (Python 3.12+) nicht wieder einschleppen: utils.timez.utc_naive nutzen
     for fn in ("utcnow", "utcfromtimestamp"):
         config.addinivalue_line("filterwarnings", rf"error:datetime\.datetime\.{fn}\(\) is deprecated:DeprecationWarning")
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _fresh_ai_switch():
+    """KI-Schalter-Zwischenspeicher (60 s) vor jedem Test leeren – Tests schreiben den
+    Schalter teils direkt per sqlite in die DB."""
+    try:
+        from utils import ai_chat as _A
+        _A._CHAT_ENABLED_AT[0] = -1e9
+    except Exception:
+        pass
+    yield

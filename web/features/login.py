@@ -34,6 +34,7 @@ from config import (
 
 from web.core.render import _render
 from web.core.security import (
+    _logout_everywhere, _same_site,
     COOKIE_SECURE, _ADMIN_COOKIE, _admin_ids, _admin_sign, _ADMIN_TTL, _DISCORD_AUTH, _DISCORD_ME,
     _DISCORD_TOKEN, _hmac, _login_next, _LOGIN_NEXT_COOKIE, _MEMBER_COOKIE, _member_name,
     _member_sign, _MEMBER_TTL, _OAUTH_STATE_COOKIE, _safe_local_redirect,
@@ -153,6 +154,10 @@ async def h_map_callback(req):
 
 
 async def h_map_logout(req):
+    if not _same_site(req):
+        # Von einer fremden Seite ausgelöst (<img src=…/logout>): nichts tun, nur weiterleiten
+        raise _map_lang_redirect("/map", pick_lang(req))
+    await _logout_everywhere(req)
     resp = _map_lang_redirect("/map", pick_lang(req))
     resp.del_cookie(_MEMBER_COOKIE)
     resp.del_cookie(_ADMIN_COOKIE)          # ein Login setzt beide → Abmelden entfernt beide

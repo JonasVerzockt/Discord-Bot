@@ -94,6 +94,8 @@ async def _konto_page(req, uid, flash: str = "", form: dict | None = None, open_
     # Produktsuche (GET ?ps=…)
     ps = (req.query.get("ps") or "").strip()[:80]
     ps_results, ps_more = [], 0
+    if ps and not _rate("psearch:" + _hmac("ps", uid), 30, 60):
+        ps = ""                                   # zu viele Suchen in kurzer Zeit → kurz pausieren
     if ps:
         from utils.price_tracking import _find_products_for_tracking
         have = {(int(p["product_id"]), int(p["variant_id"] or 0)) for p in d["tracked"]}
@@ -516,7 +518,7 @@ async def _konto_ki_chat(req, form, uid, lang, bot, act):
         raise web.HTTPForbidden(text="owner only")
     from utils.ai_chat import set_chat_enabled
     on = form.get("on") == "1"
-    set_chat_enabled(on, uid)
+    await asyncio.to_thread(set_chat_enabled, on, uid)
     raise _konto_back(req, "ki_on" if on else "ki_off", "betreiber")
 
 

@@ -702,13 +702,17 @@ class AiChatCog(commands.Cog):
                 await ctx.respond("❌ Das globale Budget kann nur der Betreiber zurücksetzen "
                                   "(`/ai_budget erhoehen zeitraum:heute`).", ephemeral=True)
                 return
-            used = A.get_global_cost_today() - (A.daily_limit() - cfg.AI_CHAT_DAILY_BUDGET_USD)
-            if used > 0:
-                A.add_budget_extra("day", used, "ai_reset", ctx.author.id)
+            def _reset_global():
+                used = A.get_global_cost_today() - (A.daily_limit() - cfg.AI_CHAT_DAILY_BUDGET_USD)
+                if used > 0:
+                    A.add_budget_extra("day", used, "ai_reset", ctx.author.id)
+            await asyncio.to_thread(_reset_global)
         else:
-            with A._db() as con:
-                con.execute("UPDATE ai_chat_budget SET cost_usd=0.0 WHERE date=? AND user_id=?",
-                            (A._today(), user.id))
+            def _reset_user():
+                with A._db() as con:
+                    con.execute("UPDATE ai_chat_budget SET cost_usd=0.0 WHERE date=? AND user_id=?",
+                                (A._today(), user.id))
+            await asyncio.to_thread(_reset_user)
         logger.info("🤖 [AI-Chat] /ai_reset %s durch %s", f"user={user.id}" if user else "global", ctx.author.id)
 
         lang  = await get_user_lang(self.bot, ctx.author.id, ctx.guild_id)
@@ -773,7 +777,7 @@ class AiChatCog(commands.Cog):
     async def ai_budget_status(self, ctx: discord.ApplicationContext) -> None:
         if not await self._owner(ctx):
             return
-        await ctx.respond(budget_overview_text(), ephemeral=True)
+        await ctx.respond(await asyncio.to_thread(budget_overview_text), ephemeral=True)
 
     @ai_budget.command(name="gutschrift", description="Give a user extra budget once (beyond their daily limit)",
                        description_localizations={"de": "Einer Person einmalig Budget über ihr Tageslimit hinaus geben"})
@@ -846,7 +850,7 @@ class AiChatCog(commands.Cog):
             return
         key = add_budget_extra(zeitraum, betrag, notiz, ctx.author.id)
         label = {"day": "Tageslimit", "month": "Monatslimit", "year": "Jahreslimit"}[zeitraum]
-        await ctx.respond(f"⬆️ {label} für **{key}** um **${betrag:.2f}** erhöht.\n\n" + budget_overview_text(),
+        await ctx.respond(f"⬆️ {label} für **{key}** um **${betrag:.2f}** erhöht.\n\n" + await asyncio.to_thread(budget_overview_text),
                           ephemeral=True)
 
 

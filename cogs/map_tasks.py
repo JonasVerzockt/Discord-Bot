@@ -235,8 +235,15 @@ class MapTasksCog(commands.Cog, name="MapTasks"):
             logger.error("❌ Schleife MapTasksCog.geodata_refresh fehlgeschlagen – nächster Lauf folgt", exc_info=True)
 
     async def _geodata_retry_later(self):
-        await asyncio.sleep(_GEODATA_RETRY_S)
-        await self._geodata_once()
+        try:
+            await asyncio.sleep(_GEODATA_RETRY_S)
+            if not await self._geodata_once():
+                logger.warning("🗺️ Geodaten: auch der Nachholversuch hatte Fehler – nächster regulärer "
+                               "Lauf in %s Tagen", MAP_GEODATA_REFRESH_DAYS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.error("❌ Geodaten-Nachholversuch fehlgeschlagen", exc_info=True)
 
     async def _geodata_once(self) -> bool:
         """Ein Lauf; True = ohne Fehler. Fehlerzeilen (✗) als Warnung loggen."""
@@ -247,6 +254,10 @@ class MapTasksCog(commands.Cog, name="MapTasks"):
             logger.warning("🗺️ Geodaten-Refresh fehlgeschlagen: %s", e)
             return False
         bad = [ln for ln in lines if ln.startswith(("✗", "⚠"))]
+        for ln in bad:
+            if "SHA-256" in ln:              # möglicher Austausch beim CDN → deutlich melden
+                logger.error("🗺️ Geodaten: %s", ln)
+        bad = [ln for ln in bad if "SHA-256" not in ln]   # nicht doppelt loggen
         if bad:
             logger.warning("🗺️ Geodaten-Refresh mit Problemen: %s", " · ".join(bad))
         logger.info("🗺️ Geodaten-Refresh: %s", " · ".join(lines))

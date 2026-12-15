@@ -94,7 +94,7 @@ class AdminCog(commands.Cog, name="Admin"):
         e = discord.Embed(title=l10n.get("health_title", lang), color=ADMIN_COLOR)
         try:
             from utils.health import _collect_health
-            overall, sections = await _collect_health(self.bot, lang)
+            overall, sections = await _collect_health(self.bot, lang, fresh=True)
             e.description = f"{icon.get(overall[0], '❔')} **{overall[1]}**"
             for sec in sections:
                 checks = sec["checks"]
@@ -300,11 +300,17 @@ class AdminCog(commands.Cog, name="Admin"):
 
                 try:
                     admin_user = await self.bot.fetch_user(ctx.author.id)
+                    note = ""
+                    if data.get("incomplete"):
+                        # ehrlich bleiben: kein „erfolgreich“ für eine lückenhafte Auskunft
+                        note = "\n" + l10n.get("data_export_incomplete", lang,
+                                                areas=", ".join(map(str, data["incomplete"])))
+                        logger.warning("Datenexport %s unvollständig: %s", uid, data["incomplete"])
                     await admin_user.send(
-                        l10n.get("data_export_success", lang),
+                        l10n.get("data_export_success", lang) + note,
                         file=file,
                     )
-                    await ctx.followup.send(l10n.get("admin_dm_sent", lang), ephemeral=True)
+                    await ctx.followup.send(l10n.get("admin_dm_sent", lang) + note, ephemeral=True)
                 except discord.Forbidden:
                     await ctx.followup.send(l10n.get("data_export_error", lang), ephemeral=True)
             except Exception as e:
@@ -355,23 +361,34 @@ class AdminCog(commands.Cog, name="Admin"):
                 "dm_log",
                 "quiet_offer_queue",
             ]
-            export: dict = {"exported_at": utc_naive().isoformat() + "Z", "tables": {}}
+            export: dict = {"exported_at": utc_naive().isoformat() + "Z", "tables": {},
+                            "truncated": [], "errors": {}}
             for table in tables:
                 try:
                     rows = await execute_db(
-                        self.bot, f"SELECT * FROM {table} LIMIT 500", fetch=True
-                    )
+                        self.bot, f"SELECT * FROM {table} LIMIT 501", fetch=True
+                    ) or []
+                    if len(rows) > 500:              # gekürzt → im Export sichtbar machen
+                        rows = rows[:500]
+                        export["truncated"].append(table)
                     export["tables"][table] = [dict(r) for r in rows]
-                except Exception:
-                    export["tables"][table] = None  # Tabelle existiert nicht
+                except Exception as e:
+                    logger.warning("⚠️ Export: Tabelle %s nicht lesbar: %s", table, e)
+                    export["tables"][table] = None
+                    export["errors"][table] = type(e).__name__
 
             payload = json.dumps(export, ensure_ascii=False, indent=2, default=str)
             buf = io.BytesIO(payload.encode("utf-8"))
             buf.seek(0)
             file = discord.File(buf, filename="db_export.json")
             total = sum(len(v) for v in export["tables"].values() if v is not None)
+            note = ""
+            if export["truncated"]:
+                note += "\n⚠️ Gekürzt (max. 500 Zeilen): " + ", ".join(export["truncated"])
+            if export["errors"]:
+                note += "\n❌ Nicht lesbar: " + ", ".join(export["errors"])
             await ctx.followup.send(
-                l10n.get("admin_export_header", lang, rows=total),
+                l10n.get("admin_export_header", lang, rows=total) + note,
                 file=file,
                 ephemeral=True,
             )

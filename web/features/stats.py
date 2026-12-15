@@ -27,7 +27,9 @@ from utils.currency import ensure_rates
 from utils import shop_stats
 from config import SHOPS_DATA_FILE, VERSION
 
+from aiohttp import web
 from web.core.render import _render, STATIC_DIR
+from web.core.security import _hmac, _ip, _rate
 from utils.web_keys import BOT_KEY
 
 logger = logging.getLogger("cogs.board")   # Name wie vor dem Umbau (Log-Filter/-Auswertung)
@@ -237,6 +239,8 @@ async def h_stats(req):
     """Öffentliche Statistik-Seite. Aggregiert live aus shops_data.json (15-min-Cache).
     Währungskurse werden zuvor sichergestellt (für die späteren EUR-Preisblöcke)."""
     lang = pick_lang(req)
+    if not _rate("stats:" + _hmac("st", _ip(req)), 60, 60):
+        raise web.HTTPTooManyRequests(text="rate limited")
     range_key = req.query.get("range", "12")
     if range_key not in shop_stats.RANGE_MONTHS:
         range_key = "12"

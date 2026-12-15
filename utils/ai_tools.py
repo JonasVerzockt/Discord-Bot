@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import logging
 from urllib.parse import quote
 
@@ -144,6 +145,8 @@ def _price_level(sh: dict) -> dict | None:
 
 _MAX_STR = 300                                       # einzelnes Textfeld (Titel, Beschreibung)
 _LINK_KEYS = {"link", "board", "url"}
+_MD_LINK = re.compile(r"\[([^\]]{0,200})\]\([^)]*\)")         # [Text](URL) → Text
+_BARE_URL = re.compile(r"(?i)\b(?:https?://|www\.)\S+")
 
 
 def _clean(obj, key: str = ""):
@@ -154,9 +157,12 @@ def _clean(obj, key: str = ""):
     if isinstance(obj, (list, tuple)):
         return [_clean(v, key) for v in obj]
     if isinstance(obj, str):
-        if key in _LINK_KEYS:
+        if key in _LINK_KEYS or key.endswith(("_url", "_link")):
             ok = obj.lower().startswith("https://") or (BOARD_PUBLIC_URL and obj.startswith(BOARD_PUBLIC_URL + "/"))
             return obj if ok and not any(c.isspace() for c in obj) else ""
+        # Fremdtext (z. B. Rabatt-Beschreibung aus Discord): keine eingeschleusten Links
+        obj = _MD_LINK.sub(r"\1", obj)
+        obj = _BARE_URL.sub("[Link entfernt]", obj)
         return obj if len(obj) <= _MAX_STR else obj[:_MAX_STR] + "…"
     return obj
 

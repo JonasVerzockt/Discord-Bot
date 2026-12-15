@@ -80,9 +80,11 @@ class BoardCog(commands.Cog, name="Board"):
             await web.TCPSite(self.runner, BOARD_BIND, BOARD_PORT).start()
             logger.info("🌐 Feedback-Board läuft auf http://%s:%d (öffentlich: %s)",
                         BOARD_BIND, BOARD_PORT, BOARD_PUBLIC_URL or "—")
-            self.incident_monitor.start()   # Vorfall-Historie der Status-Kacheln
         except Exception as e:
             logger.error("❌ Board-Start fehlgeschlagen: %s", e, exc_info=True)
+        # Vorfall-Historie + Owner-Alarme auch dann, wenn die Webseite nicht startet
+        if not self.incident_monitor.is_running():
+            self.incident_monitor.start()
 
     @tasks.loop(minutes=1)
     async def incident_monitor(self):

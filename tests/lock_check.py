@@ -30,9 +30,12 @@ def pins(path: Path) -> dict[str, str]:
 def mismatches(req: Path = ROOT / "requirements.txt", lock: Path = ROOT / "requirements.lock") -> list[str]:
     if not lock.exists():
         return ["requirements.lock fehlt"]
-    want, have = pins(req), pins(lock)
-    return [f"{n}: requirements.txt {v} ≠ Lockfile {have.get(n, 'fehlt')}"
-            for n, v in sorted(want.items()) if have.get(n) != v]
+    sys.path.insert(0, str(ROOT))
+    from update import _lock_line_problems, _pins   # dieselbe Prüfung wie der Auto-Deploy (auch Extras)
+    want, have = _pins(str(req)), _pins(str(lock))
+    out = [f"{n}: requirements.txt {v} ≠ Lockfile {have.get(n, 'fehlt')}"
+           for n, v in sorted(want.items()) if have.get(n) != v]
+    return out + _lock_line_problems(lock.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

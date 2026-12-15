@@ -59,11 +59,14 @@ def _occ_date(nxt) -> str:
     return nxt.astimezone(BERLIN).strftime("%Y-%m-%d")
 
 
-async def _rsvp_info(app, keys, me):
-    """{(event_id, occ): {"count", "going", "names"}} für die angefragten Vorkommen."""
+async def _rsvp_info(app, keys, me, anon_label: str = "anonym"):
+    """{(event_id, occ): {"count", "going", "names"}} für die angefragten Vorkommen.
+    Wer auf der Karte „anonym“ gewählt hat, erscheint auch hier ohne Namen."""
     out = {k: {"count": 0, "going": False, "names": []} for k in keys}
     if not keys:
         return out
+    anon = {str(r["user_id"]) for r in await execute_db(
+        app[BOT_KEY], "SELECT user_id FROM map_entries WHERE show_name=0", fetch=True) or []}
     oldest = min(k[1] for k in keys)
     rows = await execute_db(app[BOT_KEY],
         "SELECT event_id, occ_date, user_id FROM map_event_rsvp WHERE occ_date >= ? "
@@ -76,7 +79,7 @@ async def _rsvp_info(app, keys, me):
         if not name:                                  # kein Mitglied mehr -> nicht mitzählen
             continue
         out[k]["count"] += 1
-        out[k]["names"].append(name)
+        out[k]["names"].append(anon_label if str(r["user_id"]) in anon else name)
         if me and str(r["user_id"]) == str(me):
             out[k]["going"] = True
     return out
@@ -89,7 +92,8 @@ async def h_map_events(req):
         raise web.HTTPTooManyRequests(text="rate limited")
     evs = await _approved_events(req.app)
     me = _aam_member(req)
-    rsvp = await _rsvp_info(req.app, [(r["id"], _occ_date(n)) for n, r in evs], me)
+    rsvp = await _rsvp_info(req.app, [(r["id"], _occ_date(n)) for n, r in evs], me,
+                            translate(pick_lang(req), "map_anon"))
     data = []
     for nxt, r in evs:
         end_iso, end_has_time = "", False
@@ -145,7 +149,7 @@ async def h_map_event_rsvp(req):
     else:
         await execute_db(bot, "INSERT OR IGNORE INTO map_event_rsvp (event_id, occ_date, user_id) "
                               "VALUES (?,?,?)", (eid, occ, str(uid)), commit=True)
-    info = (await _rsvp_info(req.app, [(eid, occ)], uid))[(eid, occ)]
+    info = (await _rsvp_info(req.app, [(eid, occ)], uid, translate(pick_lang(req), "map_anon")))[(eid, occ)]
     return web.json_response({"occ": occ, "going": info["going"], "going_count": info["count"],
                               "going_names": info["names"]}, headers={"Cache-Control": "no-store"})
 
@@ -294,14 +298,22 @@ def _ics_build(req, rows, feed: bool = True, name: str | None = None, source: st
     return ("\r\n".join(_ics_fold(l) for l in lines) + "\r\n").encode("utf-8")
 
 
+def _ics_cache() -> str:
+    """Ohne feste BOARD_PUBLIC_URL steckt der Host aus der Anfrage im Inhalt → nicht in
+    geteilten Caches ablegen (sonst ließe sich ein falscher Host einschleusen)."""
+    return "public, max-age=3600" if BOARD_PUBLIC_URL else "private, max-age=3600"
+
+
 async def h_map_events_ics(req):
     """Abonnierbarer ICS-Feed aller freigegebenen Events."""
+    if not _map_rate_ok(req):
+        raise web.HTTPTooManyRequests(text="rate limited")
     rows = await execute_db(req.app[BOT_KEY],
         "SELECT * FROM map_events WHERE status='approved' ORDER BY start_at", fetch=True) or []
     return web.Response(body=_ics_build(req, rows, feed=True),
                         headers={"Content-Type": "text/calendar; charset=utf-8",
                                  "Content-Disposition": "inline; filename=aam-events.ics",
-                                 "Cache-Control": "public, max-age=3600"})
+                                 "Cache-Control": _ics_cache()})
 
 
 async def h_map_event_ics(req):
@@ -319,4 +331,4 @@ async def h_map_event_ics(req):
     return web.Response(body=_ics_build(req, rows, feed=False),
                         headers={"Content-Type": "text/calendar; charset=utf-8",
                                  "Content-Disposition": f"attachment; filename=aam-event-{eid}.ics",
-                                 "Cache-Control": "public, max-age=3600"})
+                                 "Cache-Control": _ics_cache()})

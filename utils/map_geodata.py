@@ -19,11 +19,11 @@ utils/map_geodata.py – Besorgt ALLE für die Halter-Karte nötigen Geodaten,
 vollautomatisch und ohne externe Tools (kein ogr2ogr, keine amtlichen ZIPs).
 
 Quellen (alle offen lizenziert, stabile Direkt-URLs):
-  • Leaflet (BSD-2)                     -> static/leaflet.js|css  (Kartenbibliothek)
-  • Leaflet.markercluster (MIT)         -> static/leaflet.markercluster.js + MarkerCluster*.css
-  • geoBoundaries ADM1 (Lizenz je Land, s. BOUNDARY_CREDITS) -> static/*_bundeslaender/kantone.geojson
+  • Leaflet (BSD-2)                     -> data/static_gen/leaflet.js|css  (Kartenbibliothek)
+  • Leaflet.markercluster (MIT)         -> data/static_gen/leaflet.markercluster.js + MarkerCluster*.css
+  • geoBoundaries ADM1 (Lizenz je Land, s. BOUNDARY_CREDITS) -> data/static_gen/*_bundeslaender/kantone.geojson
   • GeoNames PLZ-Dumps (CC BY 4.0)      -> data/plz_dach.csv (PLZ+Ort+Region+Koordinaten)
-  • GeoNames Länder-Dumps (CC BY 4.0)   -> static/map_cities.json (Orte ab 50.000 Einw. + Hauptstädte)
+  • GeoNames Länder-Dumps (CC BY 4.0)   -> data/static_gen/map_cities.json (Orte ab 50.000 Einw. + Hauptstädte)
 
 Aufruf aus dem Bot: `refresh()` (blockierendes I/O -> im Thread ausführen, s. cogs/map_tasks).
 Attribution steht im Footer der Kartenseite. Ohne diese Dateien läuft der Bot mit dem
@@ -33,6 +33,7 @@ import csv
 import io
 import json
 import logging
+import hashlib
 import os
 import math
 import time
@@ -45,6 +46,25 @@ from config import BASE_DIR, DATA_DIR
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(BASE_DIR) / "static"
+# Heruntergeladene Kartendateien liegen in data/ (beschreibbar), nicht in static/: so bleibt
+# der Code-Ordner static/ (map.js, …) für den gehärteten Bot-Dienst schreibgeschützt.
+GEN_DIR = Path(DATA_DIR) / "static_gen"
+
+
+def static_path(name: str) -> Path:
+    """Pfad einer statischen Datei. Nur die vom Bot HERUNTERGELADENEN Kartendateien (SOURCES,
+    map_cities.json) kommen aus data/static_gen/ (ältere Installationen: noch static/).
+    Alles andere (map.js, intro.js, CSS …) immer aus dem schreibgeschützten static/: eine
+    Datei gleichen Namens in data/ kann Code-Dateien so nicht überdecken."""
+    if name in _gen_names():
+        p = GEN_DIR / name
+        if p.exists():
+            return p
+    return STATIC_DIR / name
+
+
+def _gen_names() -> frozenset[str]:
+    return frozenset([dest.name for _u, dest in SOURCES] + [CITIES_FILE.name])
 _UA = {"User-Agent": "AAM-Bot map-data fetch (+https://board.jonasants.de)"}
 
 # Direkt-Downloads (url -> Zielpfad).
@@ -56,18 +76,18 @@ _UA = {"User-Agent": "AAM-Bot map-data fetch (+https://board.jonasants.de)"}
 GEOBOUNDARIES_COMMIT = "8ce2700661a28ee944350e2b329bbabb58d2ff83"     # Stand 27.11.2026
 _GEO = f"https://media.githubusercontent.com/media/wmgeolab/geoBoundaries/{GEOBOUNDARIES_COMMIT}/releaseData/gbOpen"
 SOURCES: list[tuple[str, Path]] = [
-    ("https://unpkg.com/leaflet@1.9.4/dist/leaflet.js",  STATIC_DIR / "leaflet.js"),
-    ("https://unpkg.com/leaflet@1.9.4/dist/leaflet.css", STATIC_DIR / "leaflet.css"),
+    ("https://unpkg.com/leaflet@1.9.4/dist/leaflet.js",  GEN_DIR / "leaflet.js"),
+    ("https://unpkg.com/leaflet@1.9.4/dist/leaflet.css", GEN_DIR / "leaflet.css"),
     # Pin-Clustering: Leaflet.markercluster (MIT), Version fest gepinnt.
-    ("https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js", STATIC_DIR / "leaflet.markercluster.js"),
-    ("https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css",         STATIC_DIR / "MarkerCluster.css"),
-    ("https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css", STATIC_DIR / "MarkerCluster.Default.css"),
-    (f"{_GEO}/DEU/ADM1/geoBoundaries-DEU-ADM1_simplified.geojson", STATIC_DIR / "de_bundeslaender.geojson"),
-    (f"{_GEO}/AUT/ADM1/geoBoundaries-AUT-ADM1_simplified.geojson", STATIC_DIR / "at_bundeslaender.geojson"),
-    (f"{_GEO}/CHE/ADM1/geoBoundaries-CHE-ADM1_simplified.geojson", STATIC_DIR / "ch_kantone.geojson"),
+    ("https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js", GEN_DIR / "leaflet.markercluster.js"),
+    ("https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css",         GEN_DIR / "MarkerCluster.css"),
+    ("https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css", GEN_DIR / "MarkerCluster.Default.css"),
+    (f"{_GEO}/DEU/ADM1/geoBoundaries-DEU-ADM1_simplified.geojson", GEN_DIR / "de_bundeslaender.geojson"),
+    (f"{_GEO}/AUT/ADM1/geoBoundaries-AUT-ADM1_simplified.geojson", GEN_DIR / "at_bundeslaender.geojson"),
+    (f"{_GEO}/CHE/ADM1/geoBoundaries-CHE-ADM1_simplified.geojson", GEN_DIR / "ch_kantone.geojson"),
     # Liechtenstein: ADM1 = Gemeinden; ADM0 als Landesumriss als Fallback.
-    (f"{_GEO}/LIE/ADM1/geoBoundaries-LIE-ADM1_simplified.geojson", STATIC_DIR / "li_gemeinden.geojson"),
-    (f"{_GEO}/LIE/ADM0/geoBoundaries-LIE-ADM0_simplified.geojson", STATIC_DIR / "li_land.geojson"),
+    (f"{_GEO}/LIE/ADM1/geoBoundaries-LIE-ADM1_simplified.geojson", GEN_DIR / "li_gemeinden.geojson"),
+    (f"{_GEO}/LIE/ADM0/geoBoundaries-LIE-ADM0_simplified.geojson", GEN_DIR / "li_land.geojson"),
 ]
 
 # Quellenangaben der Umrisse. geoBoundaries bündelt nur – die Lizenz kommt vom jeweiligen Bereitsteller
@@ -158,7 +178,19 @@ PLZ_MAX_AGE_DAYS = 25
 CITIES_URL = "https://download.geonames.org/export/dump/{cc}.zip"
 CITIES_MIN_POP = 100_000
 CITY_CODES = {"PPL", "PPLA", "PPLA2", "PPLA3", "PPLA4", "PPLC"}   # ohne PPLX (Stadtteile)
-CITIES_FILE = STATIC_DIR / "map_cities.json"
+CITIES_FILE = GEN_DIR / "map_cities.json"
+
+
+# Feste SHA-256 der ausgelieferten Skripte/Stile (Inhalt kann sich beim CDN nicht still ändern).
+# leaflet.js/.css = offizielle SRI-Werte (leafletjs.com/install.html, „Leaflet 1.9“);
+# markercluster: identisch von unpkg.com und cdn.jsdelivr.net geladen. Neue Version → hier neu eintragen.
+PINNED_SHA256: dict[str, str] = {
+    "leaflet.js": "db49d009c841f5ca34a888c96511ae936fd9f5533e90d8b2c4d57596f4e5641a",
+    "leaflet.css": "a7837102824184820dfa198d1ebcd109ff6d0ff9a2672a074b9a1b4d147d04c6",
+    "leaflet.markercluster.js": "1e4e1d22972a3926f48598e0caf14e3fe7049835d428a344fed4f9e3665b3508",
+    "MarkerCluster.css": "614dea0a98ff3f4ead74f04918f6b1d1b9ba435c25b5fc23b21a394d1e3e4d87",
+    "MarkerCluster.Default.css": "61258232d98d64dc2a7b1e02130d67421bc5b9bda5994eef70228ff97570c170",
+}
 
 
 def _download(url: str, dest: Path, force: bool) -> str:
@@ -168,8 +200,19 @@ def _download(url: str, dest: Path, force: bool) -> str:
             data = r.read()
     except Exception as e:
         return f"✗ {dest.name} ({e})" if not dest.exists() else f"✗ {dest.name} ({e}, alte Datei bleibt)"
-    if not force and dest.exists() and dest.stat().st_size == len(data):
-        return f"= {dest.name} unverändert"
+    want = PINNED_SHA256.get(dest.name)
+    if want is None and dest.suffix in (".js", ".css"):
+        return f"✗ {dest.name} (kein fester SHA-256 in PINNED_SHA256 – nicht übernommen)"
+    if want and hashlib.sha256(data).hexdigest() != want:
+        return (f"✗ {dest.name} (SHA-256 passt nicht zur festen Version – nicht übernommen"
+                + (", alte Datei bleibt)" if dest.exists() else ")"))
+    if not force and dest.exists():
+        try:
+            old = dest.read_bytes()
+        except OSError:
+            old = None
+        if old == data:                          # Inhalt vergleichen, nicht nur die Größe
+            return f"= {dest.name} unverändert"
     tmp = dest.with_suffix(dest.suffix + ".tmp")
     tmp.write_bytes(data)
     tmp.replace(dest)
@@ -336,7 +379,7 @@ def parse_cities(lines, cc: str, local: dict | None = None) -> list[dict]:
 
 
 def _build_cities(force: bool) -> str:
-    """Baut static/map_cities.json aus den GeoNames-Länderdumps (DE/AT/CH/LI)."""
+    """Baut data/static_gen/map_cities.json aus den GeoNames-Länderdumps (DE/AT/CH/LI)."""
     if not force and CITIES_FILE.exists():
         age = (time.time() - CITIES_FILE.stat().st_mtime) / 86400
         if age < PLZ_MAX_AGE_DAYS:
@@ -382,9 +425,11 @@ def refresh(force: bool = False) -> list[str]:
             out.append(f"✗ {dest.name} ({e})")
     for c in BOUNDARY_CREDITS:              # Lizenz-Metadaten mitladen (nur für check_licenses)
         try:
-            _download(_meta_url(c["meta"]), META_DIR / (c["meta"].replace("/", "_") + ".json"), force)
-        except Exception:
-            pass
+            r = _download(_meta_url(c["meta"]), META_DIR / (c["meta"].replace("/", "_") + ".json"), force)
+        except Exception as e:
+            r = f"✗ Lizenzdaten {c['meta']} ({e})"
+        if r.startswith("✗"):
+            out.append("⚠ " + r[2:])              # sichtbar, aber kein Abbruch (alte Datei bleibt)
     for e in check_licenses():
         out.append(f"⚠ Quellenangabe prüfen: {e}")
     try:

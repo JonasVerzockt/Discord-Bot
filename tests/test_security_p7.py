@@ -54,7 +54,7 @@ def test_upvote_once_per_ip_even_without_cookie():
         async with TestClient(TestServer(build_app(bot))) as c:
             for _ in range(3):
                 c.session.cookie_jar.clear()                       # Cookie löschen hilft nicht mehr
-                await c.post(f"/upvote/{sid}", allow_redirects=False)
+                await c.post(f"/upvote/{sid}", headers={"Sec-Fetch-Site": "same-origin"}, allow_redirects=False)
         n = await board_one("SELECT COUNT(*) AS n FROM board_votes WHERE submission_id=?", (sid,))
         await board_exec("DELETE FROM board_votes WHERE submission_id=?", (sid,))
         await board_exec("DELETE FROM board_submissions WHERE id=?", (sid,))

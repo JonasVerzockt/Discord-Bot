@@ -152,3 +152,19 @@ async def board_execmany(query: str, seq) -> int:
             raise
         return cur.rowcount
     return await _run(_s)
+
+
+async def board_tx(statements: list[tuple[str, tuple]]) -> int:
+    """Mehrere Schreib-Queries in EINER Transaktion (alles oder nichts). Summe der Zeilen."""
+    def _s():
+        c = _conn()
+        total = 0
+        try:
+            for q, p in statements:
+                total += max(0, c.execute(q, p).rowcount or 0)
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        return total
+    return await _run(_s)

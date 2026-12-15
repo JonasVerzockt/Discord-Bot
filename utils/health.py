@@ -22,6 +22,7 @@ Genutzt vom Board (Status-Seite, Monitor-Loop) und von /bot status.
 Aus cogs/board.py herausgelöst (5.0.0); Logik unverändert.
 """
 
+import asyncio
 import logging
 import os
 import time
@@ -200,7 +201,7 @@ _BOT_JOBS = [
     ("Account", "delete_retry", "Fehlgeschlagene Konto-Löschungen nachholen", False, ""),
     ("Reviews", "delete_retry_loop", "Sheet-Zeilen gelöschter Bewertungen nachholen", False, ""),
     ("Notifications", "feedback_expiry_loop",     "Rückfragen 👍/🔄 ablaufen lassen",  False, ""),
-    ("Tasks",         "optimize_db",              "DB-Optimierung (VACUUM)",           False, ""),
+    ("Tasks",         "optimize_db",              "DB-Optimierung (VACUUM)",           False, "sonntags 04:41"),
     ("Tasks",         "update_bot_status",        "Bot-Statusanzeige aktualisieren",   False, ""),
     ("CommandLog",    "flush_log",                "Command-Log schreiben",             False, ""),
     ("CommandLog",    "cleanup_log",              "Command-Log aufräumen (Retention)", False, ""),
@@ -383,7 +384,30 @@ def _inat_tile() -> dict:
                 detail=f"letzter erfolgreicher Abruf {berlin_from_utc_naive(ok, '%Y-%m-%d %H:%M:%S')}")
 
 
-async def _collect_health(bot, lang: str = "de"):
+_HEALTH_CACHE: dict[str, tuple[float, tuple]] = {}
+_HEALTH_LOCKS: dict[str, "asyncio.Lock"] = {}
+_HEALTH_TTL = 5.0                     # Sekunden: viele gleichzeitige Besucher → eine Auswertung
+
+
+async def _collect_health(bot, lang: str = "de", fresh: bool = False):
+    """Wie _collect_health_now, für Webseiten aber höchstens alle 5 Sekunden neu berechnet
+    (öffentliche Seite + 5-Sekunden-Polling). fresh=True für Monitor und Admin-Befehle."""
+    import time as _t
+    if fresh:
+        res = await _collect_health_now(bot, lang)
+        _HEALTH_CACHE[lang] = (_t.monotonic(), res)
+        return res
+    lock = _HEALTH_LOCKS.setdefault(lang, asyncio.Lock())
+    async with lock:                  # gleichzeitige Anfragen warten auf EINE Auswertung
+        hit = _HEALTH_CACHE.get(lang)
+        if hit and _t.monotonic() - hit[0] < _HEALTH_TTL:
+            return hit[1]
+        res = await _collect_health_now(bot, lang)
+        _HEALTH_CACHE[lang] = (_t.monotonic(), res)
+        return res
+
+
+async def _collect_health_now(bot, lang: str = "de"):
     """Sammelt alle Health-Checks in Sektionen (Kern · In-Bot-Jobs · externe Cronjobs).
     Jeder Check ist gekapselt (ein Fehler bricht die Seite nicht ab). state ∈ ok|warn|down|off;
     'off' (grau) = bewusst deaktiviert/optional und zählt NICHT gegen den Gesamtstatus.
@@ -462,7 +486,7 @@ async def _record_incidents(bot) -> None:
     (warn/down) bzw. schließen (ok/off → ended_at). Wird minütlich vom Monitor-Loop
     aufgerufen. 'off' (grau/deaktiviert) zählt wie OK (kein Vorfall)."""
     try:
-        _, sections = await _collect_health(bot)
+        _, sections = await _collect_health(bot, fresh=True)
     except Exception as e:
         logger.warning("⚠️ Incident-Monitor: Health-Erhebung fehlgeschlagen: %s", e)
         return

@@ -292,3 +292,27 @@ def test_legacy_pending_feedback_expires():
         return n, st, user.texts
     n, st, texts = asyncio.run(go())
     assert n == 1 and st == "expired" and any("no feedback received" in t for t in texts if t)
+
+
+def test_partial_dm_marks_only_first_product_when_nothing_complete(nt, monkeypatch):
+    """Teil 1 kommt an, Teil 2 scheitert; der erste Eintrag reicht über beide Teile → er gilt als
+    gesehen (sonst käme derselbe Anfang alle 5 Minuten), der Rest kommt beim nächsten Lauf."""
+    import cogs.notifications as N
+
+    def fake_split(entries, max_length):
+        assert len(entries) == 3                     # Kopf + 2 Produkte
+        return ["Kopf + Anfang Produkt 1", "Ende Produkt 1", "Produkt 2"], [0, 1, 2]
+    monkeypatch.setattr(N, "split_availability_messages_mapped", fake_split)
+    calls = {"n": 0}
+    orig = FakeUser.send
+
+    async def flaky(self, content=None, embed=None, view=None):
+        if embed is not None and not embed.description.startswith(("🏆", "🎉")):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise discord.HTTPException(SimpleNamespace(status=500, reason="Server Error"), "kaputt")
+        return await orig(self, content=content, embed=embed, view=view)
+    monkeypatch.setattr(FakeUser, "send", flaky)
+    r = nt(regions="de,at", answer="🔄")
+    assert r.res == [None] and len(r.user.embeds) == 1
+    assert len(r.seen) == 1 and r.status == "active"

@@ -37,27 +37,80 @@ from datetime import datetime
 from config import BASE_DIR, LOG_DIR
 
 
-_SECRET_QS = re.compile(r"(?i)\b(api_key|apikey|access_token|token|key)=([^&\s'\"]+)")
+# Name eines geheimen Feldes: …token / …secret / password / api-key / Authorization / Cookie,
+# auch mit Präfix/Suffix (DISCORD_TOKEN, bot_token, secret_key). „tokens“ (max_tokens) bleibt.
+# Gesucht wird das Kernwort selbst, ohne Präfix-Suche: linearer Aufwand auch bei langen Zeilen
+# wie „token_token_…“ (eine Präfix-Wiederholung wäre quadratisch → Bot hängt). Ein Präfix davor
+# bleibt stehen, der Wert wird trotzdem geschwärzt. „key“ allein nur ohne Präfix (check_key,
+# sort_key bleiben lesbar; api_key/access_key stehen in der Liste).
+_NAME = (r"(?:(?:token|secret|password|passwd|passphrase|pwd|api[-_]?key|apikey|access[-_]?key|"
+         r"private[-_]?key|session[-_]?id|sessionid|session|authorization|cookie)"
+         r"|(?<![A-Za-z0-9_-])(?:key|pw|pass))(?![a-z])"
+         r"(?:[-_](?!(?:counts?|len|length|limits?|types?|usage|used|size|costs?|ttl|expiry|expires)\b)"
+         r"[A-Za-z0-9]{1,24}){0,3}")            # token_count/token_limit sind Zahlen, kein Geheimnis
+_MAX_LEN = 20000                    # längere Meldungen werden vor dem Schwärzen gekürzt
+# Name = Wert / "Name": "Wert" / 'Name': 123 / Name: Wert (Wert in "…", '…', ohne Anführungszeichen, Zahl)
+_SECRET_KV = re.compile(
+    r"""(?i)(["']?""" + _NAME + r"""["']?\s*[:=]\s*)"""
+    r"""((?:(?:Bearer|Bot|Basic|Token|Digest|ApiKey)\s+)?"""        # „token: Bot abc“ → Schema + Wert
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"[^"]*$|'[^']*$|[^\s,;&'"}\])]+))""")
+# (auch ein durch Kürzen offenes "abc… ohne schließendes Anführungszeichen wird geschwärzt)
+_SECRET_RAW = (
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}"),                                   # Anthropic/OpenAI-artige Schlüssel
+    re.compile(r"(?i)(\b(?:Proxy-)?Authorization:)[ \t]*[^\r\n]+"),          # Authorization-Header: ganzer Rest
+    re.compile(r"(?i)(\b(?:password|passwd|passphrase|pwd)[ \t]*[:=][ \t]*)(?![\"'])[^\r\n]+"),  # Passwort mit Leerzeichen
+    re.compile(r"(?i)(\bBearer)\s+[A-Za-z0-9._\-~+/=]{16,}"),                  # Bearer-Token ohne Header-Namen
+    re.compile(r"(?i)(\b(?:Set-)?Cookie:)\s*[^\r\n]+"),                         # Cookie-Header komplett
+    re.compile(r"\b[MNO][A-Za-z0-9_-]{23,27}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}"),  # Discord-Bot-Token
+)
 
 
-def redact(text: str) -> str:
-    """API-Schlüssel in URLs (…?api_key=XYZ) für Logs unkenntlich machen."""
-    return _SECRET_QS.sub(lambda m: f"{m.group(1)}=***", text)
+def _mask_value(v: str) -> str:
+    return v[0] + "***" + v[0] if v[:1] in ("'", '"') else "***"
+
+
+def _raw_sub(m: re.Match) -> str:
+    if not m.lastindex:
+        return "***"
+    g = m.group(1)
+    return g + ("***" if g[-1:] in " \t=" else " ***")
+
+
+def redact(text: str, max_len: int = _MAX_LEN) -> str:
+    """API-Schlüssel, Tokens, Passwörter und Cookies (Zuweisungen, URL-Parameter, JSON,
+    Python-Dicts, Header, bekannte Formate) für Logs unkenntlich machen."""
+    if len(text) > 4 * max_len:             # extrem lang: grob vorkürzen (Schutz vor Riesenzeilen)
+        text = text[:2 * max_len] + " …[gekürzt]… " + text[-2 * max_len:]
+    for rx in _SECRET_RAW:
+        text = rx.sub(_raw_sub, text)
+    text = _SECRET_KV.sub(lambda m: m.group(1) + (m.group(2) if m.group(2) in _KEEP else _mask_value(m.group(2))),
+                          text)
+    # erst NACH dem Schwärzen kürzen: ein Geheimnis an der Schnittkante bleibt nicht halb stehen
+    if len(text) > max_len:                 # Anfang und Ende behalten (Fehlertyp steht am Ende)
+        text = text[:max_len // 3] + " …[gekürzt]… " + text[-(max_len - max_len // 3):]
+    return text
+
+
+_KEEP = {"***"}                    # bereits geschwärzt
 
 
 class RedactSecrets(logging.Filter):
-    """Log-Filter: maskiert Schlüssel in Query-Strings (z. B. aus requests-Fehlertexten)."""
+    """Log-Filter: maskiert Schlüssel und Tokens in jeder Log-Meldung und in Tracebacks."""
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
         except Exception:
+            # Formatfehler: nicht die rohen Argumente ausgeben, sondern geschwärzt
+            record.msg, record.args = redact(f"{record.msg} {record.args!r}"), ()
             return True
-        if "=" in msg:
-            red = redact(msg)
-            if red != msg:
-                record.msg, record.args = red, ()
+        red = redact(msg)
+        if red != msg:
+            record.msg, record.args = red, ()
         if record.exc_info and record.exc_info[1] is not None and not record.exc_text:
-            record.exc_text = redact(logging.Formatter().formatException(record.exc_info))
+            # Tracebacks großzügiger (100.000 Zeichen), damit keine Aufrufstelle verloren geht
+            record.exc_text = redact(logging.Formatter().formatException(record.exc_info), 100_000)
+        if record.stack_info:
+            record.stack_info = redact(record.stack_info, 100_000)
         return True
 
 

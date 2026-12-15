@@ -40,7 +40,7 @@ from datetime import time as dtime
 from zoneinfo import ZoneInfo
 import discord
 from discord.ext import commands, tasks
-from utils.db import execute_db, execute_many
+from utils.db import execute_db, execute_many, execute_tx
 from utils.localization import get_user_lang, l10n
 from cogs.server_settings import allowed_channel
 from utils.availability import is_merch_product, load_shop_data, normalize_species_name, strip_html
@@ -53,7 +53,7 @@ from utils.account import is_quiet
 from utils.price_tracking import (
     _current_variant_map, _display_title, _find_products_for_tracking,
     _get_latest_prices_sync, _get_latest_variant_prices_sync, _get_price_reason_sync,
-    _REASON_KEYS,
+    _REASON_KEYS, PRICE_HISTORY_DB,
 )
 from utils.price_tracking_views import ShopSelectView, UntrackView
 
@@ -282,6 +282,8 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
             )
             if not rows:
                 return
+            if not PRICE_HISTORY_DB.exists():
+                raise RuntimeError(f"{PRICE_HISTORY_DB.name} fehlt – Preisänderungen nicht prüfbar")
 
             prod_ids = list({r["product_id"] for r in rows if (r["variant_id"] or 0) == 0})
             var_ids  = list({r["variant_id"] for r in rows if (r["variant_id"] or 0) > 0})
@@ -353,7 +355,8 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
                     )
 
         except Exception as e:
-            logger.error("❌ check_price_changes error: %s", e, exc_info=True)
+            logger.error("❌ check_price_changes error: %s", e)
+            raise                         # Pipeline-Kachel zeigt ✗ (Details dort mit Traceback)
 
     # ── Arten-Beobachtungen prüfen (Teil der Daten-Pipeline) ──────────────────
 
@@ -376,21 +379,25 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
             shop_data = await load_shop_data(self.bot)
             await ensure_rates()
 
+            failed = 0
             for watch in watches:
                 if is_quiet(watch["user_id"]):
                     continue        # Ruhezeit: Baseline bleibt, Meldung kommt danach
                 try:
                     await self._process_species_watch(watch, shop_data)
                 except Exception as e:
+                    failed += 1
                     logger.error(
                         "❌ species watch error user=%s species=%s: %s",
-                        watch["user_id"], watch["species"], e,
+                        watch["user_id"], watch["species"], e, exc_info=True,
                     )
             # Sammel-PN nachholen, die wegen Ruhezeit um 10 Uhr ausgefallen ist
             await self._flush_removed(overdue_only=True)
-
         except Exception as e:
-            logger.error("❌ check_species_watches error: %s", e, exc_info=True)
+            logger.error("❌ check_species_watches error: %s", e)
+            raise                         # Pipeline-Kachel zeigt ✗
+        if failed:                        # Einzelfehler sind schon geloggt → nur die Pipeline-Kachel ✗
+            raise RuntimeError(f"{failed} von {len(watches)} Arten-Beobachtungen fehlgeschlagen")
 
     async def _process_species_watch(self, watch: dict, shop_data: dict):
         """Verarbeitet eine einzelne Arten-Beobachtung."""
@@ -535,23 +542,15 @@ class PriceTrackingCog(commands.Cog, name="PriceTracking"):
         return {r["variant_id"]: (r["variant_title"], r["last_price"], r["currency"]) for r in rows}
 
     async def _save_variant_baseline(self, user_id: str, species: str, pid: int, cvars: dict) -> None:
-        """Ersetzt die Varianten-Baseline eines Produkts durch den aktuellen Satz."""
-        await execute_db(
-            self.bot,
-            "DELETE FROM user_species_watch_variant_seen "
-            "WHERE user_id=? AND watched_species=? AND product_id=?",
-            (user_id, species, int(pid)), commit=True,
-        )
-        if not cvars:
-            return
-        await execute_many(
-            self.bot,
-            "INSERT OR REPLACE INTO user_species_watch_variant_seen "
-            "(user_id, watched_species, product_id, variant_id, variant_title, last_price, currency) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [(user_id, species, int(pid), int(vid), t, pr, cur)
-             for vid, (t, pr, cur) in cvars.items()],
-        )
+        """Ersetzt die Varianten-Baseline eines Produkts durch den aktuellen Satz
+        (eine Transaktion: bei einem Fehler bleibt die alte Baseline vollständig)."""
+        stmts = [("DELETE FROM user_species_watch_variant_seen "
+                  "WHERE user_id=? AND watched_species=? AND product_id=?", (user_id, species, int(pid)))]
+        stmts += [("INSERT OR REPLACE INTO user_species_watch_variant_seen "
+                   "(user_id, watched_species, product_id, variant_id, variant_title, last_price, currency) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?)", (user_id, species, int(pid), int(vid), t, pr, cur))
+                  for vid, (t, pr, cur) in cvars.items()]
+        await execute_tx(self.bot, stmts)
 
     async def _process_variant_watch(self, user_id: str, species: str, pid: int,
                                      product: dict, cvars: dict) -> None:

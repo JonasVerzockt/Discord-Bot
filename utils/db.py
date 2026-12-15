@@ -149,6 +149,33 @@ async def execute_tx(bot, statements: list[tuple[str, tuple]]) -> int:
     return await bot.loop.run_in_executor(_executor, _sync)
 
 
+async def execute_tx_fn(bot, fn):
+    """fn(conn) in EINER Schreib-Transaktion (BEGIN IMMEDIATE): Lesen und Schreiben ohne
+    Lücke, in der ein anderer Schreiber dazwischenkommt. Rückgabe = Rückgabe von fn;
+    bei Fehler Rollback + Exception. fn läuft im DB-Thread: nur conn benutzen, nie
+    execute_db & Co. aufrufen (die liefen auf derselben Verbindung bzw. blockierten)."""
+    def _sync():
+        conn = _get_conn()
+        try:
+            if conn.in_transaction:
+                # Liegen gebliebene, nicht abgeschlossene Arbeit nicht still übernehmen
+                logger.warning("⚠️ DB: offene Transaktion vor execute_tx_fn verworfen")
+                conn.rollback()
+            conn.execute("BEGIN IMMEDIATE")
+            result = fn(conn)
+            conn.commit()
+            return result
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            logger.error(f"❌ DB error (Transaktion) | {e}")
+            raise
+
+    return await bot.loop.run_in_executor(_executor, _sync)
+
+
 _SCHEMA_FILE = Path(__file__).resolve().parent / "schema.sql"
 _SCHEMA = _SCHEMA_FILE.read_text(encoding="utf-8")
 
@@ -168,6 +195,7 @@ _MIGRATIONS = [
     ("swarm_reports",  "w_src",           "ALTER TABLE swarm_reports ADD COLUMN w_src TEXT"),
     ("shops",          "url_override",    "ALTER TABLE shops ADD COLUMN url_override TEXT DEFAULT NULL"),
     ("discount_codes", "status_override", "ALTER TABLE discount_codes ADD COLUMN status_override TEXT"),
+    ("discount_codes", "author_id",       "ALTER TABLE discount_codes ADD COLUMN author_id TEXT"),
     ("user_price_tracking", "target_price", "ALTER TABLE user_price_tracking ADD COLUMN target_price REAL"),
     ("user_price_tracking", "target_mode",  "ALTER TABLE user_price_tracking ADD COLUMN target_mode TEXT"),
     ("ai_chat_history",     "model",         "ALTER TABLE ai_chat_history ADD COLUMN model TEXT DEFAULT ''"),
@@ -241,7 +269,7 @@ def _rebuild_upt(conn) -> None:
 async def init_db(bot) -> None:
     """Legt alle Tabellen an (idempotent). Befüllt EU-Länderliste wenn leer."""
     def _sync():
-        conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+        conn = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=30)
         try:
             # WAL: bessere Nebenläufigkeit (Leser blockieren Schreiber nicht).
             # Persistent – muss nur einmal gesetzt werden.
@@ -258,13 +286,20 @@ async def init_db(bot) -> None:
                     conn.commit()
                     logger.info(f"🔄 DB-Migration: {_table}.{_col} Spalte hinzugefügt")
                 except Exception as e:
+                    # Ohne die Spalte schlagen später Befehle still fehl → Start lieber abbrechen
                     logger.error(f"❌ DB-Migration {_table}.{_col} fehlgeschlagen: {e}")
+                    raise RuntimeError(f"DB-Migration {_table}.{_col} fehlgeschlagen: {e}") from e
             # PK-Rebuild-Migration: user_price_tracking um variant_id erweitern
             # (bestehende Zeilen -> variant_id=0 = "ganzes Produkt", Verhalten unveraendert)
             try:
                 _migrate_upt_variant_id(conn)
             except Exception as e:
                 logger.error(f"❌ variant_id-Migration fehlgeschlagen: {e}")
+                raise RuntimeError(f"variant_id-Migration fehlgeschlagen: {e}") from e
+            # Indizes auf Spalten, die erst per Migration kommen (nicht in schema.sql, sonst
+            # schlägt das Schema bei alten DBs vor der Migration fehl)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_discount_codes_author_id ON discount_codes(author_id)")
+            conn.commit()
             # EU-Länder nur einmalig befüllen
             cur = conn.cursor()
             cur.execute("SELECT COUNT(*) FROM eu_countries")

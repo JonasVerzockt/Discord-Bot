@@ -22,6 +22,7 @@ build_app(bot) registriert alle Routen; gestartet wird der Server von cogs/board
 Aus cogs/board.py herausgelöst (5.0.0); Logik unverändert.
 """
 
+import logging
 from aiohttp import web
 
 from web.core.static import h_favicon, h_static
@@ -67,6 +68,10 @@ async def security_headers(request, handler):
         for k, v in SECURITY_HEADERS.items():
             exc.headers.setdefault(k, v)
         raise
+    except Exception:                       # unerwarteter Fehler → 500, aber mit Schutz-Headern
+        logging.getLogger(__name__).error("❌ Board %s %s: unerwarteter Fehler", request.method,
+                                          request.path, exc_info=True)
+        resp = web.Response(status=500, text="500: Internal Server Error")
     for k, v in SECURITY_HEADERS.items():
         resp.headers.setdefault(k, v)
     return resp
@@ -89,16 +94,16 @@ def build_app(bot) -> web.Application:
         web.post("/impressum/contact", h_impressum_contact),
         web.get("/status.json", h_status_json),
         web.get("/status/check/{key}", h_status_detail),
-        web.post("/status/incident/{id}/note", h_incident_note),
+        web.post("/status/incident/{id:[0-9]+}/note", h_incident_note),
         web.get("/submit", h_submit_form), web.post("/submit", h_submit),
-        web.post("/upvote/{id}", h_upvote), web.get("/submission/{id}", h_detail),
+        web.post("/upvote/{id:[0-9]+}", h_upvote), web.get("/submission/{id:[0-9]+}", h_detail),
         web.get("/admin/login", h_login_form),
         web.get("/admin/logout", h_logout), web.get("/admin", h_admin),
-        web.post("/admin/{id}/approve", h_approve), web.post("/admin/{id}/reject", h_reject),
-        web.post("/admin/{id}/status", h_status), web.post("/admin/{id}/delete", h_delete),
-        web.get("/admin/{id}/edit", h_edit_form), web.post("/admin/{id}/edit", h_edit),
-        web.post("/admin/{id}/comment", h_comment_add),
-        web.post("/admin/comment/{cid}/delete", h_comment_del),
+        web.post("/admin/{id:[0-9]+}/approve", h_approve), web.post("/admin/{id:[0-9]+}/reject", h_reject),
+        web.post("/admin/{id:[0-9]+}/status", h_status), web.post("/admin/{id:[0-9]+}/delete", h_delete),
+        web.get("/admin/{id:[0-9]+}/edit", h_edit_form), web.post("/admin/{id:[0-9]+}/edit", h_edit),
+        web.post("/admin/{id:[0-9]+}/comment", h_comment_add),
+        web.post("/admin/comment/{cid:[0-9]+}/delete", h_comment_del),
         web.post("/admin/import", h_import),
         # ── Halter-Karte ──────────────────────────────────────────────────────
         web.get("/map", h_map),

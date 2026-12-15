@@ -3,10 +3,12 @@
 <p class=muted>{{ t('submit_anon') }}</p>
 <p class=muted>{{ t('submit_terms') }}</p>
 <form method=post action="/submit?lang={{ lang }}">
- <label>{{ t('f_type') }}</label><select name=type>{% for ty in types %}<option value="{{ty}}">{{ type_label(ty) }}</option>{% endfor %}</select>
- <label>{{ t('f_title') }}</label><input name=title maxlength=120 required>
- <label>{{ t('f_desc') }}</label><textarea name=body rows=6 maxlength=4000></textarea>
- <label>{{ t('f_name') }}</label><input name=submitter_name maxlength=40 placeholder="{{ t('ph_anon') }}">
+ <label>{{ t('f_type') }}</label><select name=type>{% for ty in types %}<option value="{{ty}}"{% if form.type == ty %} selected{% endif %}>{{ type_label(ty) }}</option>{% endfor %}</select>
+ <label>{{ t('f_title') }}</label><input name=title maxlength=120 required value="{{ form.title }}">
+ <label>{{ t('f_desc') }}</label><textarea name=body rows=6 maxlength=4000>{{ form.body }}</textarea>
+ <label>{{ t('f_name') }}</label><input name=submitter_name maxlength=40 placeholder="{{ t('ph_anon') }}" value="{{ form.submitter_name }}">
+ <label>{{ t('contact_captcha', q=captcha_q) }}</label><input name=captcha maxlength=6 required autocomplete=off inputmode=numeric>
+ <input type=hidden name=captcha_sig value="{{ captcha_sig }}">
  <input class=hp type=text name=website tabindex=-1 autocomplete=off>
  <div style="margin-top:14px"><button class=btn>{{ t('btn_send') }}</button> <a href="/?lang={{ lang }}">{{ t('cancel') }}</a></div>
 </form>{% endblock %}

@@ -73,10 +73,23 @@ def test_forwarded_for_only_behind_trusted_proxy(monkeypatch):
 def test_logout_clears_both_cookies(path):
     async def go(c):
         c.session.cookie_jar.update_cookies(BS._cookies("admin"))
-        r = await c.get(path, allow_redirects=False)
+        r = await c.get(path, headers={"Sec-Fetch-Site": "same-origin"}, allow_redirects=False)
         return r.headers.getall("Set-Cookie", [])
     cleared = " ".join(_client_run(go))
     assert "board_admin=" in cleared and "board_member=" in cleared
+
+
+@pytest.mark.parametrize("path", ["/admin/logout", "/map/logout"])
+def test_logout_from_foreign_page_does_nothing(path):
+    """<img src=…/logout> auf einer fremden Seite: keine Cookies löschen, nur weiterleiten.
+    Alte Browser ohne Sec-Fetch-Site und ohne Referer gelten ebenfalls als fremd."""
+    async def go(c, headers):
+        c.session.cookie_jar.update_cookies(BS._cookies("admin"))
+        r = await c.get(path, headers=headers, allow_redirects=False)
+        return r.status, r.headers.getall("Set-Cookie", [])
+    for h in ({"Sec-Fetch-Site": "cross-site"}, {}, {"Referer": "https://evil.example/x"}):
+        status, cookies = _client_run(lambda c: go(c, h))
+        assert status in (302, 303) and not cookies
 
 
 # ── Captcha ───────────────────────────────────────────────────────────────────
