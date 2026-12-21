@@ -17,7 +17,7 @@ google-auth==2.63.5
 requests==2.34.2
 
 # Fuzzy Matching
-rapidfuzz==3.14.7
+rapidfuzz==4.0.1
 
 # System-Stats (/system Befehl)
 psutil==7.2.2
