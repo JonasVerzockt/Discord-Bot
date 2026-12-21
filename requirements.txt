@@ -7,11 +7,11 @@
 py-cord==2.8.1
 
 # KI-Parser (Claude Haiku)
-anthropic==2.20.0
+anthropic==2.22.0
 
 # Google Sheets
 gspread==6.2.1
-google-auth==2.63.5
+google-auth==2.63.7
 
 # HTTP (Grabber)
 requests==2.34.2
