@@ -74,8 +74,11 @@ def test_month_sum_only_current_month(budget):
     assert AC.get_global_cost_month() == pytest.approx(1.25 if today == first else 1.5)
 
 
-def test_no_monthly_limit_when_zero(budget):
+def test_no_monthly_limit_when_zero(budget, monkeypatch):
     _, first, _ = _days()
+    # Am 1. des Monats ist first == heute: dann darf das Tageslimit nicht greifen,
+    # sonst prüft der Test das Tages- statt des Monatslimits.
+    monkeypatch.setattr(cfg, "AI_CHAT_DAILY_BUDGET_USD", 1000.0)
     budget(first, 100.0)
     assert AC.month_exhausted(1.0) is False
     ok, _ = AC.check_budget(UID, 0.01, "de")
