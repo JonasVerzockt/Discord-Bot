@@ -93,6 +93,14 @@ def _fnum(v):
         return None
 
 
+def _offer_has_price(o: dict) -> bool:
+    """Gleiche Regel wie die Anzeige: lagernde Variante mit Preis oder Preis am Produkt."""
+    if any(v.get("in_stock") and v.get("is_active") and _has_price(v.get("price"))
+           for v in o.get("variants") or []):
+        return True
+    return _has_price(o.get("min")) or _has_price(o.get("max"))
+
+
 def _has_price(v) -> bool:
     """True, wenn ein echter positiver Preis vorliegt (nicht 0/leer/unbekannt)."""
     f = _fnum(v)
@@ -179,7 +187,8 @@ class SellsCog(commands.Cog, name="Sells"):
         # (sonst würde 'eu' als wörtlicher Ländercode nirgends matchen). allowed=None -> kein Filter.
         allowed = set(await expand_regions(self.bot, [cc_raw])) if cc_raw else None
 
-        def _collect(match_fn, collapse_key: str | None = None, collapse_disp: str | None = None):
+        def _collect(match_fn, collapse_key: str | None = None, collapse_disp: str | None = None,
+                     allowed=allowed):
             """Sammelt Arten + Angebote aus allen (Länder-gefilterten) Shops für
             Produkte, deren species-Feld match_fn erfüllt.
 
@@ -246,26 +255,53 @@ class SellsCog(commands.Cog, name="Sells"):
         #    Ist die Suche ein Binomen (Gattung+Art), werden alle Treffer unter
         #    dieser einen Art gebündelt (Varianten/Bundles als Unterpunkte) –
         #    sonst wie bisher pro (dekodiertem) Artnamen gruppiert.
-        if " " in search:
-            found_species, offers, display = _collect(
-                lambda sp: matches_species_query(sp, query),
-                collapse_key=search, collapse_disp=_binomial_display(search),
-            )
-        else:
-            found_species, offers, display = _collect(lambda sp: matches_species_query(sp, query))
-        # 2) Fallback nur, wenn exakt nichts gefunden wurde: Teilsuche (z.B. reines
-        #    Epitheton „aethiops"), strukturell auf saubere Binomen begrenzt, damit
-        #    weiterhin kein Merch durchrutscht.
-        if not found_species:
-            found_species, offers, display = _collect(
-                lambda sp: is_live_ant_species(sp) and search in normalize_species_name(sp)
-            )
+        def _find(allowed_set):
+            if " " in search:
+                res = _collect(
+                    lambda sp: matches_species_query(sp, query),
+                    collapse_key=search, collapse_disp=_binomial_display(search),
+                    allowed=allowed_set,
+                )
+            else:
+                res = _collect(lambda sp: matches_species_query(sp, query), allowed=allowed_set)
+            # 2) Fallback nur, wenn exakt nichts gefunden wurde: Teilsuche (z.B. reines
+            #    Epitheton „aethiops"), strukturell auf saubere Binomen begrenzt, damit
+            #    weiterhin kein Merch durchrutscht.
+            if not res[0]:
+                res = _collect(
+                    lambda sp: is_live_ant_species(sp) and search in normalize_species_name(sp),
+                    allowed=allowed_set,
+                )
+            return res
+
+        found_species, offers, display = _find(allowed)
+
+        async def _send_empty(key: str) -> None:
+            """Leeres Ergebnis melden. Mit Regionsfilter wird die Region genannt und
+            gegengeprüft, ob es ohne Filter lagernde Angebote mit Preis gibt."""
+            if not cc_raw:
+                await ctx.followup.send(l10n.get(key, lang, query=query))
+                return
+            region = "EU" if cc_raw == "eu" else country_label(cc_raw, lang)
+            lines = [l10n.get(f"{key}_region", lang, query=query, region=region)]
+            _, all_offers, _ = _find(None)
+            priced = [o for lst in all_offers.values() for o in lst if _offer_has_price(o)]
+            countries = {o["country"] for o in priced if o["country"]}
+            if not priced:
+                lines.append(l10n.get("sells_elsewhere_none", lang))
+            else:
+                lines.append(l10n.get(
+                    "sells_elsewhere_one" if len(priced) == 1 else "sells_elsewhere_many", lang,
+                    n=len(priced),
+                    places=" ".join(flag_emoji(c) for c in sorted(countries)) or "🏳️",
+                ))
+            await ctx.followup.send("\n".join(lines))
 
         if not found_species:
-            await ctx.followup.send(l10n.get("sells_none", lang, query=query))
+            await _send_empty("sells_none")
             return
         if not offers:
-            await ctx.followup.send(l10n.get("sells_no_stock", lang, query=query))
+            await _send_empty("sells_no_stock")
             return
 
         # Preis-Ampel: jedes Angebot gegen seinen eigenen Preis der letzten 12 Monate.
@@ -350,7 +386,7 @@ class SellsCog(commands.Cog, name="Sells"):
                 species_blocks[sp] = sp_parts
 
         if not species_blocks:
-            await ctx.followup.send(l10n.get("sells_no_stock", lang, query=query))
+            await _send_empty("sells_no_stock")
             return
 
         shown_species = sorted(species_blocks, key=lambda k: display.get(k, k).lower())
